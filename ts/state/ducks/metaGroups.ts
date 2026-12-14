@@ -8,7 +8,6 @@ import {
   WithGroupPubkey,
 } from 'libsession_util_nodejs';
 import { concat, intersection, isEmpty, isNil, uniq } from 'lodash';
-import { ConfigDumpData } from '../../data/configDump/configDump';
 import { HexString } from '../../node/hexStrings';
 import { SignalService } from '../../protobuf';
 import { getSwarmPollingInstance } from '../../session/apis/snode_api';
@@ -28,14 +27,10 @@ import { GroupSync } from '../../session/utils/job_runners/jobs/GroupSyncJob';
 import { RunJobResult } from '../../session/utils/job_runners/PersistedJob';
 import { LibSessionUtil } from '../../session/utils/libsession/libsession_utils';
 import { ed25519Str } from '../../session/utils/String';
-import { getUserED25519KeyPairBytes } from '../../session/utils/User';
 import { stringify, toFixedUint8ArrayOfLength } from '../../types/sqlSharedTypes';
 import {
-  getGroupPubkeyFromWrapperType,
-  isMetaGroupWrapperType,
-} from '../../webworker/workers/browser/libsession_worker_functions';
-import {
   MetaGroupWrapperActions,
+  MultiEncryptWrapperActions,
   UserGroupsWrapperActions,
 } from '../../webworker/workers/browser/libsession_worker_interface';
 import { StateType } from '../reducer';
@@ -54,7 +49,6 @@ import { tr } from '../../localization/localeTools';
 import { type GroupMemberGetRedux, makeGroupMemberGetRedux } from './types/groupReduxTypes';
 import { uploadFileToFsWithOnionV4 } from '../../session/apis/file_server_api/FileServerApi';
 import { urlToBlob } from '../../types/attachments/VisualAttachment';
-import { encryptProfile } from '../../util/crypto/profileEncrypter';
 import { processNewAttachment } from '../../types/MessageAttachment';
 import type { StoreGroupMessageSubRequest } from '../../session/apis/snode_api/SnodeRequestTypes';
 import { sectionActions } from './section';
@@ -222,7 +216,7 @@ const initNewGroupInWrapper = createAsyncThunk(
           sender: us,
           sentAt,
           convo,
-          markAlreadySent: false, // the store below will mark the message as sent with dbMsgIdentifier
+          markAlreadySent: false, // the store below will mark the message as sent with dbMessageIdentifier
           messageHash: null,
         });
         groupMemberChange = await GroupUpdateMessageFactory.getWithoutHistoryControlMessage({
@@ -231,7 +225,7 @@ const initNewGroupInWrapper = createAsyncThunk(
           groupPk,
           withoutHistory: membersHexWithoutUs,
           createAtNetworkTimestamp: sentAt,
-          dbMsgIdentifier: msgModel.id,
+          dbMessageIdentifier: msgModel.id,
         });
       }
 
@@ -371,52 +365,12 @@ const handleUserGroupUpdate = createAsyncThunk(
  */
 const loadMetaDumpsFromDB = createAsyncThunk(
   'group/loadMetaDumpsFromDB',
-  async (): Promise<Array<GroupDetailsUpdate>> => {
-    const ed25519KeyPairBytes = await getUserED25519KeyPairBytes();
-    if (!ed25519KeyPairBytes?.privKeyBytes) {
-      throw new Error('user has no ed25519KeyPairBytes.');
-    }
-
-    // Make sure all of the groups that should have a dump in DB, actually have one before we load them
-    await LibSessionUtil.createInitialDumpsMissingForGroups();
-    const variantsWithData = await ConfigDumpData.getAllDumpsWithData();
-    const allUserGroups = await UserGroupsWrapperActions.getAllGroups();
+  async (groupPubkeysToRefresh: Array<GroupPubkeyType>): Promise<Array<GroupDetailsUpdate>> => {
     const toReturn: Array<GroupDetailsUpdate> = [];
-    for (let index = 0; index < variantsWithData.length; index++) {
-      const { variant, data } = variantsWithData[index];
-      if (!isMetaGroupWrapperType(variant)) {
-        continue;
-      }
-      const groupPk = getGroupPubkeyFromWrapperType(variant);
-      const groupEd25519Pubkey = HexString.fromHexString(groupPk.substring(2));
-      const foundInUserWrapper = allUserGroups.find(m => m.pubkeyHex === groupPk);
-      if (!foundInUserWrapper) {
-        try {
-          window.log.info(
-            'metaGroup not found in userGroups. Deleting the corresponding dumps:',
-            groupPk
-          );
-
-          await ConfigDumpData.deleteDumpFor(groupPk);
-        } catch (e) {
-          window.log.warn(`ConfigDumpData.deleteDumpFor for ${groupPk} failed with `, e.message);
-        }
-        continue;
-      }
+    for (let index = 0; index < groupPubkeysToRefresh.length; index++) {
+      const groupPk = groupPubkeysToRefresh[index];
 
       try {
-        window.log.debug('loadMetaDumpsFromDB init from meta group dump', variant);
-
-        await MetaGroupWrapperActions.init(groupPk, {
-          groupEd25519Pubkey: toFixedUint8ArrayOfLength(groupEd25519Pubkey, 32).buffer,
-          groupEd25519Secretkey: foundInUserWrapper?.secretKey || null,
-          userEd25519Secretkey: toFixedUint8ArrayOfLength(ed25519KeyPairBytes.privKeyBytes, 64)
-            .buffer,
-          metaDumped: data,
-        });
-
-        // If we were sending to that member an invite/promote, we won't auto retry.
-        // We need to reset the sending state (on load from disk) so that the user can resend manually if needed
         await MetaGroupWrapperActions.memberResetAllSendingState(groupPk);
 
         const infos = await MetaGroupWrapperActions.infoGet(groupPk);
@@ -428,7 +382,7 @@ const loadMetaDumpsFromDB = createAsyncThunk(
       } catch (e) {
         // Note: Don't rethrow here, we want to load everything we can
         window.log.error(
-          `initGroup of Group wrapper of variant ${variant} failed with ${e.message} `
+          `initGroup of Group wrapper of group ${ed25519Str(groupPk)}} failed with ${e.message}`
         );
       }
     }
@@ -652,10 +606,16 @@ async function handleMemberAddedFromUI({
   // this adds them to the members wrapper etc
   await handleWithoutHistoryMembers({ groupPk, withoutHistory });
 
-  if (withHistory.length || withoutHistory.length) {
-    // We now always want to call rekey(), even if only a supplemental key was needed.
-    // This is to take care of an edge case where a user is reinvited but considers himself kicked.
-    // See SES3299
+  // A member added without history gets its first key from a rekey, which also keeps it from
+  // reading anything sent before it joined. A member added with history gets the existing keys
+  // from the supplemental above and needs no rekey, unless a rekey made here has not been loaded
+  // back yet: the supplemental carries only loaded keys, so the newest key reaches that member only
+  // through another rekey. That rekey takes the pending one's generation, and the collision it makes
+  // is resolved by the next rekey libSession asks for.
+  const rekeyPending = withHistory.length
+    ? await MetaGroupWrapperActions.keysRekeyPending(groupPk)
+    : false;
+  if (withoutHistory.length || rekeyPending) {
     await MetaGroupWrapperActions.keyRekey(groupPk);
   }
   const createAtNetworkTimestamp = NetworkTime.now();
@@ -671,7 +631,7 @@ async function handleMemberAddedFromUI({
     sender: us,
     sentAt: createAtNetworkTimestamp,
     expireUpdate: expireDetails,
-    markAlreadySent: false, // the store below will mark the message as sent with dbMsgIdentifier
+    markAlreadySent: false, // the store below will mark the message as sent with dbMessageIdentifier
     messageHash: null,
   };
   const updateMessagesToPush: Array<GroupUpdateMemberChangeMessage> = [];
@@ -686,7 +646,7 @@ async function handleMemberAddedFromUI({
       groupPk,
       withHistory,
       createAtNetworkTimestamp,
-      dbMsgIdentifier: msgModel.id,
+      dbMessageIdentifier: msgModel.id,
     });
     if (groupChange) {
       updateMessagesToPush.push(groupChange);
@@ -703,7 +663,7 @@ async function handleMemberAddedFromUI({
       groupPk,
       withoutHistory,
       createAtNetworkTimestamp,
-      dbMsgIdentifier: msgModel.id,
+      dbMessageIdentifier: msgModel.id,
     });
     if (groupChange) {
       updateMessagesToPush.push(groupChange);
@@ -842,7 +802,7 @@ async function handleMemberRemovedFromUI({
             ? createAtNetworkTimestamp + expiringDetails.expireTimer
             : null,
       },
-      markAlreadySent: false, // the store below will mark the message as sent using dbMsgIdentifier
+      markAlreadySent: false, // the store below will mark the message as sent using dbMessageIdentifier
       messageHash: null,
     });
     removedControlMessage = await GroupUpdateMessageFactory.getRemovedControlMessage({
@@ -852,7 +812,7 @@ async function handleMemberRemovedFromUI({
       removed,
       createAtNetworkTimestamp,
       fromMemberLeftMessage,
-      dbMsgIdentifier: msgModel.id,
+      dbMessageIdentifier: msgModel.id,
     });
   }
 
@@ -936,7 +896,7 @@ async function handleNameChangeFromUI({
         convo,
         createAtNetworkTimestamp
       ),
-      markAlreadySent: false, // the store below will mark the message as sent with dbMsgIdentifier
+      markAlreadySent: false, // the store below will mark the message as sent with dbMessageIdentifier
       messageHash: null,
     });
 
@@ -945,7 +905,7 @@ async function handleNameChangeFromUI({
       groupPk,
       typeOfChange: SignalService.GroupUpdateInfoChangeMessage.Type.NAME,
       updatedName: newName,
-      identifier: msg.id,
+      dbMessageIdentifier: msg.id,
       createAtNetworkTimestamp,
       secretKey: group.secretKey,
       sodium: await getSodiumRenderer(),
@@ -1014,18 +974,16 @@ async function handleAvatarChangeFromUI({
     throw new Error('Failed to process avatar');
   }
 
-  // generate a new profile key for this group
-  const profileKey = (await getSodiumRenderer()).randombytes_buf(32);
-  // encrypt the avatar data with the profile key
-  const encryptedData = await encryptProfile(processed.mainAvatarDetails.outputBuffer, profileKey);
+  // the key is derived from the uploader's seed and the content, so it is not ours to generate
+  const encryptedContent = await MultiEncryptWrapperActions.attachmentEncrypt({
+    allowLarge: false,
+    seed: await UserUtils.getUserEd25519Seed(),
+    data: new Uint8Array(processed.mainAvatarDetails.outputBuffer),
+    domain: 'profilePic',
+  });
+  const profileKey = encryptedContent.encryptionKey;
 
-  // Note: currently deterministic encryption is not supported for group's avatars
-  const deterministicEncryption = false;
-
-  const uploadedFileDetails = await uploadFileToFsWithOnionV4(
-    encryptedData,
-    deterministicEncryption
-  );
+  const uploadedFileDetails = await uploadFileToFsWithOnionV4(encryptedContent.encryptedData);
   if (!uploadedFileDetails || !uploadedFileDetails.fileUrl) {
     window?.log?.warn('File upload for groupv2 to file server failed');
     throw new Error('File upload for groupv2 to file server failed');
@@ -1070,7 +1028,7 @@ async function handleAvatarChangeFromUI({
       convo,
       createAtNetworkTimestamp
     ),
-    markAlreadySent: false, // the store below will mark the message as sent with dbMsgIdentifier
+    markAlreadySent: false, // the store below will mark the message as sent with dbMessageIdentifier
     messageHash: null,
   });
 
@@ -1078,7 +1036,7 @@ async function handleAvatarChangeFromUI({
   const avatarChangeMsg = new GroupUpdateInfoChangeMessage({
     groupPk,
     typeOfChange: SignalService.GroupUpdateInfoChangeMessage.Type.AVATAR,
-    identifier: msg.id,
+    dbMessageIdentifier: msg.id,
     createAtNetworkTimestamp,
     secretKey: group.secretKey,
     sodium: await getSodiumRenderer(),
@@ -1170,7 +1128,7 @@ async function handleClearAvatarFromUI({ groupPk }: WithGroupPubkey) {
       convo,
       createAtNetworkTimestamp
     ),
-    markAlreadySent: false, // the store below will mark the message as sent with dbMsgIdentifier
+    markAlreadySent: false, // the store below will mark the message as sent with dbMessageIdentifier
     messageHash: null,
   });
 
@@ -1178,7 +1136,7 @@ async function handleClearAvatarFromUI({ groupPk }: WithGroupPubkey) {
   const avatarChangeMsg = new GroupUpdateInfoChangeMessage({
     groupPk,
     typeOfChange: SignalService.GroupUpdateInfoChangeMessage.Type.AVATAR,
-    identifier: msg.id,
+    dbMessageIdentifier: msg.id,
     createAtNetworkTimestamp,
     secretKey: group.secretKey,
     sodium: await getSodiumRenderer(),

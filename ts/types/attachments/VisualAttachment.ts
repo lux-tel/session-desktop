@@ -2,6 +2,7 @@
 /* global document, URL, Blob */
 
 import { dataURLToBlob } from 'blob-util';
+import { existsSync, readFileSync } from 'fs';
 import { toLogFormat } from './Errors';
 
 import { DecryptedAttachmentsManager } from '../../session/crypto/DecryptedAttachmentsManager';
@@ -10,11 +11,15 @@ import { GoogleChrome } from '../../util';
 import { isAudio } from '../MIME';
 import { formatTimeDurationMs } from '../../util/i18n/formatting/generics';
 import { isTestIntegration } from '../../shared/env_vars';
-import { getFeatureFlag } from '../../state/ducks/types/releasedFeaturesReduxTypes';
+import {
+  getDataFeatureFlag,
+  getFeatureFlag,
+} from '../../state/ducks/types/releasedFeaturesReduxTypes';
 import { processAvatarData } from '../../util/avatar/processAvatarData';
 import type { ProcessedAvatarDataType } from '../../webworker/workers/node/image_processor/image_processor';
 import { ImageProcessor } from '../../webworker/workers/browser/image_processor_interface';
 import { maxAvatarDetails, maxThumbnailDetails } from '../../util/attachment/attachmentSizes';
+import { defaultAvatarPickerColor } from '../../state/ducks/types/defaultFeatureFlags';
 
 export const THUMBNAIL_CONTENT_TYPE = 'image/webp';
 
@@ -186,18 +191,36 @@ export const revokeObjectUrl = (objectUrl: string) => {
   URL.revokeObjectURL(objectUrl);
 };
 
-async function pickFileForReal() {
-  const acceptedImages = ['.png', '.gif', '.jpeg', '.jpg'];
-  if (getFeatureFlag('proAvailable')) {
-    acceptedImages.push('.webp');
-  }
+const AVATAR_MIME_BY_EXTENSION = {
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+} as const;
 
+type AvatarExtension = keyof typeof AVATAR_MIME_BY_EXTENSION;
+
+/**
+ * `.webp` is only offered when Pro is available, because it is the animated format — an animated
+ * avatar is a Pro feature. The map is what lets a path be turned back into a MIME type rather than
+ * guessed at.
+ */
+function acceptedAvatarExtensions(): Array<AvatarExtension> {
+  const accepted: Array<AvatarExtension> = ['.png', '.gif', '.jpeg', '.jpg'];
+  if (getFeatureFlag('proAvailable')) {
+    accepted.push('.webp');
+  }
+  return accepted;
+}
+
+async function pickFileForReal() {
   const [fileHandle] = await (window as any).showOpenFilePicker({
     types: [
       {
         description: 'Images',
         accept: {
-          'image/*': acceptedImages,
+          'image/*': acceptedAvatarExtensions(),
         },
       },
     ],
@@ -209,14 +232,61 @@ async function pickFileForReal() {
   return file;
 }
 
+function hexToRgb(hex: string) {
+  // Expand shorthand form (e.g. "03F") to full form (e.g. "0033FF")
+  const shorthandRegex = /^#?([a-f\d])([a-f\d])([a-f\d])$/i;
+  const replaced = hex.replace(shorthandRegex, (_m, r, g, b) => {
+    return r + r + g + g + b + b;
+  });
+
+  const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(replaced);
+  if (!result) {
+    return hexToRgb(defaultAvatarPickerColor);
+  }
+  return {
+    r: parseInt(result[1], 16),
+    g: parseInt(result[2], 16),
+    b: parseInt(result[3], 16),
+  };
+}
+
+/**
+ * The generated avatar is a solid colour and therefore never animated, so a test could not reach
+ * anything gated on `isAnimated` — nor assert anything about avatar content, since every avatar in
+ * every test was the same square. `fakeAvatarPickerFile` substitutes a real image from disk.
+ */
+function pickFileFromDisk(path: string) {
+  const accepted = acceptedAvatarExtensions();
+  const extension = accepted.find(ext => path.toLowerCase().endsWith(ext));
+
+  // Throwing rather than falling back to the generated avatar: a silent fallback would surface as a
+  // test asserting the wrong image, several steps from the typo that caused it.
+  if (!extension) {
+    const webpHint = getFeatureFlag('proAvailable') ? '' : ' (.webp needs SESSION_PRO)';
+    throw new Error(
+      `fakeAvatarPickerFile: "${path}" must end in one of ${accepted.join(', ')}${webpHint}`
+    );
+  }
+  if (!existsSync(path)) {
+    throw new Error(`fakeAvatarPickerFile: no file at "${path}"`);
+  }
+
+  const buffer = readFileSync(path);
+  return new File([buffer], `fakeAvatarPickerFile${extension}`, {
+    type: AVATAR_MIME_BY_EXTENSION[extension],
+  });
+}
+
 async function pickFileForTestIntegration() {
+  const fakeAvatarPickerFile = getDataFeatureFlag('fakeAvatarPickerFile');
+  if (fakeAvatarPickerFile) {
+    return pickFileFromDisk(fakeAvatarPickerFile);
+  }
+
+  const fakeAvatarPickerColor = getDataFeatureFlag('fakeAvatarPickerColor');
   const blueAvatarDetails = await ImageProcessor.testIntegrationFakeAvatar(
     maxAvatarDetails.maxSidePlanReupload,
-    {
-      r: 0,
-      g: 0,
-      b: 255,
-    }
+    hexToRgb(fakeAvatarPickerColor ?? defaultAvatarPickerColor)
   );
   const file = new File([blueAvatarDetails.outputBuffer], 'testIntegrationFakeAvatar.jpeg', {
     type: blueAvatarDetails.format,

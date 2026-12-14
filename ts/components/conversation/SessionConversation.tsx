@@ -52,7 +52,7 @@ import { isAudio } from '../../types/MIME';
 import { NoticeBanner } from '../NoticeBanner';
 import { SessionSpinner } from '../loading';
 import { ConversationMessageRequestButtons } from './MessageRequestButtons';
-import { RightPanel, StyledRightPanelContainer } from './right-panel/RightPanel';
+import { RightPanel } from './right-panel/RightPanel';
 import { HTMLDirection } from '../../util/i18n/rtlSupport';
 import { showLinkVisitWarningDialog } from '../dialog/OpenUrlModal';
 import { InvitedToGroup, NoMessageInConversation } from './SubtleNotification';
@@ -67,6 +67,9 @@ import {
   useSelectedWeAreAdmin,
 } from '../../state/selectors/selectedConversation';
 import { LUCIDE_ICONS_UNICODE } from '../icon/lucide';
+import { sleepFor } from '../../session/utils/Promise';
+import { uuidV4 } from '../../util/uuid';
+import { shouldScrollAfterSend } from './shouldScrollAfterSend';
 
 interface State {
   isDraggingFile: boolean;
@@ -216,7 +219,14 @@ export class SessionConversation extends Component<Props, State> {
       // this needs to be awaited otherwise, the scrollToNow won't find the new message in the db.
       // and this make the showScrollButton to be visible (even if we just scrolled to now)
       await conversationModel.sendMessage(msg);
-      await this.scrollToNow();
+      if (
+        shouldScrollAfterSend({
+          selectedConversationKey: this.props.selectedConversationKey,
+          sentConversationId: msg.conversationId,
+        })
+      ) {
+        await this.scrollToNowWithRetries(5);
+      }
     };
 
     const recoveryPhrase = getCurrentRecoveryPhrase();
@@ -225,10 +235,10 @@ export class SessionConversation extends Component<Props, State> {
     if (msg.body.replace(/\s/g, '').includes(recoveryPhrase.replace(/\s/g, ''))) {
       window.inboxStore?.dispatch(
         updateConfirmModal({
-          title: tr('warning'),
+          title: { token: 'warning' },
           i18nMessage: { token: 'recoveryPasswordWarningSendDescription' },
           okTheme: SessionButtonColor.Danger,
-          okText: tr('send'),
+          okText: { token: 'send' },
           onClickOk: () => {
             void sendAndScroll();
           },
@@ -278,9 +288,7 @@ export class SessionConversation extends Component<Props, State> {
             <div
               // if you change the class name, also update it on onKeyDown
               className={clsx('conversation-content', selectionMode && 'selection-mode')}
-              tabIndex={0}
               onKeyDown={this.onKeyDown}
-              role="navigation"
             >
               <div className="conversation-messages">
                 <NoMessageInConversation />
@@ -310,35 +318,60 @@ export class SessionConversation extends Component<Props, State> {
                 htmlDirection={this.props.htmlDirection}
               />
             </div>
-            <StyledRightPanelContainer className={clsx(isRightPanelShowing && 'show')}>
-              <RightPanel />
-            </StyledRightPanelContainer>
+            <RightPanel open={isRightPanelShowing} />
           </>
         )}
       </>
     );
   }
 
-  private async scrollToNow() {
+  /** There is a race condition after sending a message where the most recent
+   * message from the db exists but that message has not been rendered in the DOM
+   * yet. This function will scroll even if the message is not in the DOM yet as
+   * it could also not be in the DOM because the virtualised message list is
+   * scrolled up too high.
+   * Returns a duration in milliseconds to wait before re-attempting the function.
+   * 0 means don't retry.
+   */
+  private async scrollToNow(): Promise<number> {
     const conversationKey = this.props.selectedConversationKey;
     if (!conversationKey) {
-      return;
+      return 0;
     }
 
     await markAllReadByConvoId(conversationKey);
     const mostRecentMessage = await Data.getLastMessageInConversation(conversationKey);
 
     if (mostRecentMessage) {
-      await openConversationToSpecificMessage({
-        conversationKey,
-        messageIdToNavigateTo: mostRecentMessage.id,
-        shouldHighlightMessage: false,
-      });
       const messageContainer = this.messageContainerRef.current;
       if (!messageContainer) {
-        return;
+        return 100;
       }
       messageContainer.scrollTop = messageContainer.scrollHeight - messageContainer.clientHeight;
+      const targetElement = document.getElementById(`msg-${mostRecentMessage.id}`);
+
+      if (!targetElement) {
+        await openConversationToSpecificMessage({
+          conversationKey,
+          messageIdToNavigateTo: mostRecentMessage.id,
+          shouldHighlightMessage: false,
+        });
+        return 100;
+      }
+    }
+    return 0;
+  }
+
+  private async scrollToNowWithRetries(maxRetries = 5) {
+    for (let retryCount = 0, retryTimeMs = 0; retryCount < maxRetries; retryCount++) {
+      // eslint-disable-next-line no-await-in-loop
+      retryTimeMs = await this.scrollToNow();
+      if (retryTimeMs) {
+        // eslint-disable-next-line no-await-in-loop
+        await sleepFor(retryTimeMs);
+      } else {
+        break;
+      }
     }
   }
 
@@ -387,19 +420,23 @@ export class SessionConversation extends Component<Props, State> {
       return;
     }
 
-    const haveNonImage = _.some(
+    const hasStagedGenericAttachment = _.some(
       stagedAttachments,
-      attachment => !MIME.isImage(attachment.contentType)
+      attachment => !MIME.isImage(attachment.contentType) && !MIME.isVideo(attachment.contentType)
     );
-    // You can't add another attachment if you already have a non-image staged
-    if (haveNonImage) {
-      ToastUtils.pushMultipleNonImageError();
+    const newIsImage = MIME.isImage(contentType);
+    const newIsVideo = MIME.isVideo(contentType);
+    const newIsSomethingElse = !newIsImage && !newIsVideo;
+    // if we already have a generic attachment, we can't add anything else
+    if (hasStagedGenericAttachment) {
+      ToastUtils.pushAttachmentsErrorTypes();
       return;
     }
+    // We now support multiple videos/images, as long as no generic attachments are staged
 
-    // You can't add a non-image attachment if you already have attachments staged
-    if (!MIME.isImage(contentType) && stagedAttachments.length > 0) {
-      ToastUtils.pushCannotMixError();
+    // if we already have an image/video staged, we can't add a non image/video
+    if (newIsSomethingElse && stagedAttachments.length > 0) {
+      ToastUtils.pushAttachmentsErrorTypes();
       return;
     }
 
@@ -450,6 +487,7 @@ export class SessionConversation extends Component<Props, State> {
         this.addAttachments([attachmentWithVideoPreview]);
       } else {
         const attachment: StagedAttachmentType = {
+          stagedAttachmentId: uuidV4(),
           file,
           size: file.size,
           contentType,
@@ -481,6 +519,7 @@ export class SessionConversation extends Component<Props, State> {
       );
       this.addAttachments([
         {
+          stagedAttachmentId: uuidV4(),
           file,
           size: file.size,
           contentType,
@@ -513,7 +552,11 @@ export class SessionConversation extends Component<Props, State> {
     e.preventDefault();
     e.stopPropagation();
     this.dragCounter++;
-    if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+    if (
+      e.dataTransfer.items &&
+      e.dataTransfer.items.length > 0 &&
+      e.dataTransfer.items[0]?.kind === 'file'
+    ) {
       this.setState({ isDraggingFile: true });
     }
   }
@@ -535,9 +578,9 @@ export class SessionConversation extends Component<Props, State> {
     if (e?.dataTransfer?.files && e.dataTransfer.files.length > 0) {
       void this.onChoseAttachments(Array.from(e.dataTransfer.files));
       e.dataTransfer.clearData();
-      this.dragCounter = 0;
-      this.setState({ isDraggingFile: false });
     }
+    this.dragCounter = 0;
+    this.setState({ isDraggingFile: false });
   }
 
   private async updateMemberListBouncy() {
@@ -585,6 +628,7 @@ const renderVideoPreview = async (contentType: string, file: File, fileName: str
       type,
     });
     return {
+      stagedAttachmentId: uuidV4(),
       file,
       size: file.size,
       fileName,
@@ -610,6 +654,7 @@ const renderImagePreview = async (contentType: string, file: File, fileName: str
       throw new Error('Failed to create object url for image!');
     }
     return {
+      stagedAttachmentId: uuidV4(),
       file,
       size: file.size,
       fileName,
@@ -634,6 +679,7 @@ const renderImagePreview = async (contentType: string, file: File, fileName: str
   });
 
   return {
+    stagedAttachmentId: uuidV4(),
     file,
     size: file.size,
     fileName,
@@ -670,8 +716,8 @@ function OutdatedLegacyGroupBanner() {
       onBannerClick={() => {
         showLinkVisitWarningDialog('https://getsession.org/groups', dispatch);
       }}
-      unicode={LUCIDE_ICONS_UNICODE.EXTERNAL_LINK_ICON}
       dataTestId="legacy-group-banner"
+      unicode={LUCIDE_ICONS_UNICODE.EXTERNAL_LINK_ICON}
     />
   ) : null;
 }

@@ -21,14 +21,15 @@ import { AvatarHeader, CallButton } from './ConversationHeaderItems';
 import { SelectionOverlay } from './ConversationHeaderSelectionOverlay';
 import { ConversationHeaderTitle } from './ConversationHeaderTitle';
 import { tr } from '../../../localization/localeTools';
-import { groupInfoActions } from '../../../state/ducks/metaGroups';
 import { updateConfirmModal } from '../../../state/ducks/modalDialog';
 import { SessionButtonColor, SessionButton, SessionButtonType } from '../../basic/SessionButton';
 import { ConvoHub } from '../../../session/conversations';
 import { ConversationTypeEnum } from '../../../models/types';
 import { Constants } from '../../../session';
-import { useShowConversationSettingsFor } from '../../menuAndSettingsHooks/useShowConversationSettingsFor';
-import { sectionActions } from '../../../state/ducks/section';
+import { useKeyboardShortcut } from '../../../hooks/useKeyboardShortcut';
+import { KbdShortcut } from '../../../util/keyboardShortcuts';
+import { useToggleConversationSettingsFor } from '../../menuAndSettingsHooks/useToggleConversationSettingsFor';
+import { useOverlayChooseAction } from '../../../hooks/useOverlayChooseAction';
 
 const StyledConversationHeader = styled.div`
   display: flex;
@@ -36,7 +37,7 @@ const StyledConversationHeader = styled.div`
   align-items: center;
   height: var(--main-view-header-height);
   position: relative;
-  padding: 0px var(--margins-lg) 0px var(--margins-sm);
+  padding: 0px var(--margins-sm);
   background: var(--background-primary-color);
 `;
 
@@ -47,7 +48,12 @@ export const ConversationHeaderWithDetails = () => {
   const isIncomingRequest = useIsIncomingRequest(selectedConvoKey);
   const isBlocked = useSelectedIsBlocked();
 
-  const showConvoSettingsCb = useShowConversationSettingsFor(selectedConvoKey);
+  const toggleConvoSettingsCb = useToggleConversationSettingsFor(selectedConvoKey);
+
+  useKeyboardShortcut({
+    shortcut: KbdShortcut.conversationSettingsModal,
+    handler: toggleConvoSettingsCb,
+  });
 
   if (!selectedConvoKey) {
     return null;
@@ -76,16 +82,7 @@ export const ConversationHeaderWithDetails = () => {
           >
             <RecreateGroupButton />
             <CallButton />
-            <AvatarHeader
-              onAvatarClick={
-                showConvoSettingsCb
-                  ? () => {
-                      showConvoSettingsCb({ settingsModalPage: 'default' });
-                    }
-                  : undefined
-              }
-              pubkey={selectedConvoKey}
-            />
+            <AvatarHeader onAvatarClick={toggleConvoSettingsCb} pubkey={selectedConvoKey} />
           </Flex>
         )}
       </Flex>
@@ -108,20 +105,19 @@ const RecreateGroupContainer = styled.div`
 
 function useShowRecreateModal() {
   const dispatch = getAppDispatch();
+  const { openCreateGroup } = useOverlayChooseAction();
 
   return useCallback(
     (name: string, members: Array<PubkeyType>) => {
       dispatch(
         updateConfirmModal({
-          title: tr('recreateGroup'),
+          title: { token: 'recreateGroup' },
           i18nMessage: { token: 'legacyGroupChatHistory' },
-          okText: tr('theContinue'),
-          cancelText: tr('cancel'),
+          okText: { token: 'theContinue' },
+          cancelText: { token: 'cancel' },
           okTheme: SessionButtonColor.Danger,
           onClickOk: () => {
-            dispatch(sectionActions.setLeftOverlayMode('closed-group'));
-            dispatch(groupInfoActions.updateGroupCreationName({ name }));
-            dispatch(groupInfoActions.setSelectedGroupMembers({ membersToSet: members }));
+            openCreateGroup(name, members);
           },
           onClickClose: () => {
             dispatch(updateConfirmModal(null));
@@ -129,7 +125,7 @@ function useShowRecreateModal() {
         })
       );
     },
-    [dispatch]
+    [dispatch, openCreateGroup]
   );
 }
 

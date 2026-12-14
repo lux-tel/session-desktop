@@ -1,3 +1,5 @@
+import { isTestIntegration } from '../shared/env_vars';
+
 const seconds = 1000;
 const minutes = seconds * 60;
 const hours = minutes * 60;
@@ -52,11 +54,11 @@ export const TTL_DEFAULT = {
 
 export const SWARM_POLLING_TIMEOUT = {
   /** 5 seconds */
-  ACTIVE: DURATION.SECONDS * 5,
+  ACTIVE: isTestIntegration() ? DURATION.SECONDS * 1 : DURATION.SECONDS * 5,
   /** 1 minute */
-  MEDIUM_ACTIVE: DURATION.SECONDS * 60,
+  MEDIUM_ACTIVE: isTestIntegration() ? DURATION.SECONDS * 1 : DURATION.SECONDS * 60,
   /** 2 minutes */
-  INACTIVE: DURATION.SECONDS * 120,
+  INACTIVE: isTestIntegration() ? DURATION.SECONDS * 1 : DURATION.SECONDS * 120,
 };
 
 export const PROTOCOLS = {
@@ -84,12 +86,6 @@ export const CONVERSATION = {
   MAX_GLOBAL_UNREAD_COUNT: 99, // the global one does not look good with 4 digits (999+) so we have a smaller one for it
   /** NOTE some existing groups might not have joinedAtSeconds and we need a fallback value that is not falsy in order to poll and show up in the conversations list */
   LAST_JOINED_FALLBACK_TIMESTAMP: 1,
-  /**
-   * the maximum chars that can be typed/pasted in the composition box.
-   * Same as android.
-   */
-  MAX_MESSAGE_CHAR_COUNT_STANDARD: 2_000,
-  MAX_MESSAGE_CHAR_COUNT_PRO: 10_000,
   MAX_MESSAGE_MAX_LINES_BEFORE_READ_MORE: 25,
   MAX_PINNED_CONVERSATIONS_STANDARD: 5,
 

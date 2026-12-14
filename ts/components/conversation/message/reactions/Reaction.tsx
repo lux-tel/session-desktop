@@ -9,8 +9,13 @@ import {
 import { SortedReactionList } from '../../../../types/Reaction';
 import { abbreviateNumber } from '../../../../util/numbers';
 import { nativeEmojiData } from '../../../../util/emoji';
-import { ReactionPopup } from './ReactionPopup';
+import { ReactionPopup, reactionPopupNamesNeeded } from './ReactionPopup';
 import { SessionTooltip } from '../../../SessionTooltip';
+import { THEME_GLOBALS } from '../../../../themes/globals';
+import { createButtonOnKeyDownForClickEventHandler } from '../../../../util/keyboardShortcuts';
+import { focusVisibleOutline } from '../../../../styles/focusVisible';
+
+export const EMOJI_REACTION_HEIGHT = 24;
 
 const StyledReaction = styled.button<{
   selected: boolean;
@@ -20,21 +25,28 @@ const StyledReaction = styled.button<{
   justify-content: ${props => (props.$showCount ? 'flex-start' : 'center')};
   align-items: center;
 
-  background-color: var(--message-bubbles-received-background-color);
+  background-color: var(--message-bubble-incoming-background-color);
   box-shadow: 0 0 0 1px
     ${props => (props.selected ? 'var(--primary-color)' : 'var(--transparent-color)')};
   border-radius: var(--border-radius-message-box);
   box-sizing: border-box;
   padding: 0 7px;
-  margin: 0 4px var(--margins-sm);
-  height: 24px;
-  min-width: ${props => (props.$showCount ? '48px' : '24px')};
+  height: ${EMOJI_REACTION_HEIGHT}px;
+  min-width: ${props => (props.$showCount ? 2 * EMOJI_REACTION_HEIGHT : EMOJI_REACTION_HEIGHT)}px;
+  font-family: var(--font-default);
 
   span {
     width: 100%;
   }
 
   ${props => !props.onClick && 'cursor: not-allowed;'}
+
+  ${focusVisibleOutline()}
+  // box-shadow needs to be re-added in focus-visible for the selected state to show while focused
+  &:focus-visible {
+    box-shadow: 0 0 0 1px
+      ${props => (props.selected ? 'var(--primary-color)' : 'var(--transparent-color)')};
+  }
 `;
 
 const StyledReactionContainer = styled.div<{
@@ -103,7 +115,15 @@ export const Reaction = (props: ReactionProps) => {
     }
   };
 
-  const renderTooltip = inGroup && !inModal;
+  const handleReactionOnKeyDown = createButtonOnKeyDownForClickEventHandler(handleReactionClick);
+
+  // A community server can send a count without the reactors: the hover text has no name to show then.
+  const sendersOtherThanUs = senders.filter(
+    sender => sender !== me && !isUsAnySogsFromCache(sender)
+  ).length;
+  const weReacted = sendersOtherThanUs < senders.length;
+  const renderTooltip =
+    inGroup && !inModal && sendersOtherThanUs >= reactionPopupNamesNeeded(weReacted, count ?? 0);
 
   const content = useMemo(
     () =>
@@ -143,6 +163,7 @@ export const Reaction = (props: ReactionProps) => {
         $showCount={showCount}
         selected={selected()}
         onClick={handleReactionClick}
+        onKeyDown={handleReactionOnKeyDown}
         onMouseEnter={() => handlePopupReaction?.(emoji)}
       >
         <span
@@ -158,10 +179,12 @@ export const Reaction = (props: ReactionProps) => {
 
   return renderTooltip ? (
     <SessionTooltip
+      verticalPosition="top"
       horizontalPosition="right"
       debounceTimeout={50}
       content={content}
       maxContentWidth={'270px'}
+      containerMarginTop={THEME_GLOBALS['--main-view-header-height-number']}
     >
       {reactionContainer}
     </SessionTooltip>

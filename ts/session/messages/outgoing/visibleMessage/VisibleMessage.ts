@@ -55,8 +55,8 @@ export interface QuotedAttachmentWithUrl extends QuotedAttachmentCommon {
 }
 
 export interface Quote {
-  id: number;
   author: string;
+  timestamp: number;
 }
 
 export type OutgoingProMessageDetailsOrProto =
@@ -72,14 +72,20 @@ export type WithProMessageDetailsOrProto = {
   outgoingProMessageDetails: OutgoingProMessageDetailsOrProto;
 };
 
+export type CommunityInvitation = {
+  url: string;
+  name: string;
+};
+
 export type VisibleMessageParams = ExpirableMessageParams &
   WithOutgoingUserProfile &
   WithProMessageDetailsOrProto & {
     attachments?: Array<AttachmentPointerWithUrl>;
     body?: string;
-    quote?: Quote;
+    quote?: Quote | null;
     preview?: Array<PreviewWithAttachmentUrl>;
     reaction?: Reaction;
+    communityInvitation?: CommunityInvitation;
     syncTarget?: string; // undefined means it is not a synced message
   };
 
@@ -89,6 +95,7 @@ export class VisibleMessage extends DataMessageWithProfile {
   private readonly attachments?: Array<AttachmentPointerWithUrl & { deprecatedId: Long }>;
   private readonly body?: string;
   private readonly quote?: Quote;
+  private readonly communityInvitation?: CommunityInvitation;
 
   private readonly preview?: Array<PreviewWithAttachmentUrl & { deprecatedId?: Long }>;
 
@@ -99,7 +106,7 @@ export class VisibleMessage extends DataMessageWithProfile {
   constructor(params: VisibleMessageParams) {
     super({
       createAtNetworkTimestamp: params.createAtNetworkTimestamp,
-      identifier: params.identifier,
+      dbMessageIdentifier: params.dbMessageIdentifier,
       expirationType: params.expirationType,
       expireTimer: params.expireTimer,
       outgoingProMessageDetails: params.outgoingProMessageDetails,
@@ -110,7 +117,8 @@ export class VisibleMessage extends DataMessageWithProfile {
       deprecatedId: attachmentIdAsLongFromUrl(attachment.url),
     }));
     this.body = params.body;
-    this.quote = params.quote;
+    this.quote = params.quote ?? undefined;
+    this.communityInvitation = params.communityInvitation;
 
     this.preview = params.preview?.map(attachment => ({
       ...attachment,
@@ -146,7 +154,7 @@ export class VisibleMessage extends DataMessageWithProfile {
     if (this.quote) {
       dataMessage.quote = new SignalService.DataMessage.Quote();
 
-      dataMessage.quote.id = this.quote.id;
+      dataMessage.quote.id = this.quote.timestamp;
       dataMessage.quote.author = this.quote.author;
     }
 
@@ -167,12 +175,20 @@ export class VisibleMessage extends DataMessageWithProfile {
       });
     }
 
+    if (this.communityInvitation && this.communityInvitation.url) {
+      const communityInvitation = new SignalService.DataMessage.CommunityInvitation({
+        url: this.communityInvitation.url,
+        name: this.communityInvitation.name,
+      });
+      dataMessage.communityInvitation = communityInvitation;
+    }
+
     return dataMessage;
   }
 
   public isEqual(comparator: VisibleMessage): boolean {
     return (
-      this.identifier === comparator.identifier &&
+      this.dbMessageIdentifier === comparator.dbMessageIdentifier &&
       this.createAtNetworkTimestamp === comparator.createAtNetworkTimestamp
     );
   }

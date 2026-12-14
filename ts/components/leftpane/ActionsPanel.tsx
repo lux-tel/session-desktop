@@ -1,5 +1,6 @@
 import { ipcRenderer } from 'electron';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { debounce } from 'lodash';
 
 import { useSelector } from 'react-redux';
 import useInterval from 'react-use/lib/useInterval';
@@ -23,6 +24,7 @@ import { DURATION } from '../../session/constants';
 import {
   onionPathModal,
   updateDebugMenuModal,
+  updateKeyboardShortcutsMenuModal,
   userSettingsModal,
 } from '../../state/ducks/modalDialog';
 
@@ -46,17 +48,38 @@ import { GearAvatarButton } from '../buttons/avatar/GearAvatarButton';
 import { useZoomShortcuts } from '../../hooks/useZoomingShortcut';
 import { OnionStatusLight } from '../dialog/OnionStatusPathDialog';
 import { AvatarReupload } from '../../session/utils/job_runners/jobs/AvatarReuploadJob';
-import { useDebugMenuModal } from '../../state/selectors/modal';
-import { getFeatureFlagMemo } from '../../state/ducks/types/releasedFeaturesReduxTypes';
+import {
+  useDebugMenuModal,
+  useKeyboardShortcutsModal,
+  useUserSettingsModal,
+} from '../../state/selectors/modal';
+import {
+  getFeatureFlagMemo,
+  setFeatureFlag,
+} from '../../state/ducks/types/releasedFeaturesReduxTypes';
 import { useDebugKey } from '../../hooks/useDebugKey';
 import { UpdateProRevocationList } from '../../session/utils/job_runners/jobs/UpdateProRevocationListJob';
 import { getIsProAvailableMemo } from '../../hooks/useIsProAvailable';
+import { getIsAppFocused, useConversationListCollapsed } from '../../state/selectors/section';
+import { refreshProStatusOnStartupIfNeeded } from '../../state/ducks/proBackendData';
 import { SettingsKey } from '../../data/settings-key';
+import { useKeyboardShortcut } from '../../hooks/useKeyboardShortcut';
+import { KbdShortcut } from '../../util/keyboardShortcuts';
+import { useNewConversationCallback } from '../buttons/MenuButton';
+import { useFocusScope } from '../../state/focus';
+import { useOverlayChooseAction } from '../../hooks/useOverlayChooseAction';
+import { Flex } from '../basic/Flex';
+import { FlexSpacer } from '../basic/Text';
+import { focusVisibleOutline } from '../../styles/focusVisible';
+import { sectionActions } from '../../state/ducks/section';
+import { tr } from '../../localization/localeTools';
 
-const StyledContainerAvatar = styled.div`
-  padding: var(--margins-lg);
+const StyledContainerAvatar = styled.button`
   position: relative;
   cursor: pointer;
+  border-radius: 50%;
+
+  ${focusVisibleOutline()}
 `;
 
 function handleThemeSwitch() {
@@ -75,6 +98,7 @@ function handleThemeSwitch() {
     dispatch: window.inboxStore?.dispatch,
   });
 }
+const debouncedHandleThemeSwitch = debounce(handleThemeSwitch, 100);
 
 const cleanUpMediasInterval = DURATION.MINUTES * 60;
 
@@ -99,15 +123,127 @@ function useUpdateBadgeCount() {
  * Note: a job will only be added if it wasn't fetched recently, so there is no harm in running this every minute.
  */
 function usePeriodicFetchRevocationList() {
-  const proAvailable = getIsProAvailableMemo();
   useInterval(
     () => {
-      if (!proAvailable) {
-        return;
-      }
       void UpdateProRevocationList.queueNewJobIfNeeded();
     },
-    isDevProd() ? 10 * DURATION.SECONDS : 1 * DURATION.MINUTES
+    // Note: we tick every 15 minutes in prod, but the job won't be added unless it needs to
+    isDevProd() ? 15 * DURATION.SECONDS : 15 * DURATION.MINUTES
+  );
+}
+
+/**
+ * Re-evaluate the cold-launch Pro status gate whenever the app regains focus.
+ *
+ * Desktop is left running for days, so "at launch" can be a long time ago. The expiring-soon CTA arms
+ * seven days before the access expiry and nothing else fires before that window opens, so a subscriber
+ * who crosses into it while the window sits in the background would not be warned until a cold start.
+ *
+ * Focus rather than `activate`: `activate` only fires on macOS and only re-shows the window, which
+ * raises focus anyway, so focus is the event that covers every platform and every way back in.
+ *
+ * The gate itself decides whether anything happens — inside the interval it declines before reading
+ * anything, so this cannot turn into a fetch per focus.
+ */
+function useProStatusGateOnAppFocus() {
+  // The startup caller suppresses the gate when the mocks have already answered for this run; on this
+  // path there is no such caller, so the check belongs here. Without it a focus event lets a real
+  // response land on top of a mocked CTA decision, which is the case the startup suppression exists for.
+  const proStatusMocked = getFeatureFlagMemo('mockProBackendSuccess');
+  const proAvailable = getIsProAvailableMemo();
+  const isAppFocused = useSelector(getIsAppFocused);
+  const wasAppFocused = useRef(isAppFocused);
+
+  useEffect(() => {
+    const regainedFocus = isAppFocused && !wasAppFocused.current;
+    wasAppFocused.current = isAppFocused;
+
+    if (!proAvailable || proStatusMocked || !regainedFocus) {
+      return;
+    }
+    void refreshProStatusOnStartupIfNeeded();
+  }, [isAppFocused, proAvailable, proStatusMocked]);
+}
+
+function useKeyboardShortcutsModalKeyboardShortcut() {
+  const dispatch = getAppDispatch();
+  const modalState = useKeyboardShortcutsModal();
+  return useKeyboardShortcut({
+    shortcut: KbdShortcut.keyboardShortcutModal,
+    handler: () => dispatch(updateKeyboardShortcutsMenuModal(modalState ? null : {})),
+  });
+}
+
+function useUserSettingsModalKeyboardShortcut() {
+  const dispatch = getAppDispatch();
+  const modalState = useUserSettingsModal();
+  return useKeyboardShortcut({
+    shortcut: KbdShortcut.userSettingsModal,
+    handler: () => dispatch(userSettingsModal(modalState ? null : { userSettingsPage: 'default' })),
+  });
+}
+
+function useNewConversationKeyboardShortcut() {
+  const { openNewMessage, openCreateGroup, openJoinCommunity } = useOverlayChooseAction();
+  const newConversation = useNewConversationCallback();
+
+  useKeyboardShortcut({ shortcut: KbdShortcut.newConversation, handler: () => newConversation() });
+  useKeyboardShortcut({ shortcut: KbdShortcut.newMessage, handler: () => openNewMessage() });
+  useKeyboardShortcut({ shortcut: KbdShortcut.createGroup, handler: () => openCreateGroup() });
+  useKeyboardShortcut({ shortcut: KbdShortcut.joinCommunity, handler: () => openJoinCommunity() });
+}
+
+function useToggleConversationListShortcut() {
+  const dispatch = getAppDispatch();
+  const collapsed = useConversationListCollapsed();
+
+  useKeyboardShortcut({
+    shortcut: KbdShortcut.toggleConversationList,
+    handler: () => dispatch(sectionActions.setConversationListCollapsed(!collapsed)),
+  });
+}
+
+export const conversationListElementId = 'conversation-list';
+
+/**
+ * The button unmounts once the list is shown, so keyboard focus is moved into the list
+ * rather than dropped on the body.
+ */
+function focusConversationList() {
+  const list = document.getElementById(conversationListElementId);
+  const searchInput = list?.querySelector('input');
+  (searchInput ?? list)?.focus();
+}
+
+/**
+ * Only drawn while the conversation list is collapsed: collapsing it is done with the shortcut.
+ */
+function ShowConversationListButton() {
+  const dispatch = getAppDispatch();
+  const collapsed = useConversationListCollapsed();
+
+  if (!collapsed) {
+    return null;
+  }
+
+  return (
+    <SessionLucideIconButton
+      margin="0 0 0 0"
+      iconSize="medium"
+      padding="var(--margins-md)"
+      unicode={LUCIDE_ICONS_UNICODE.PANEL_LEFT_OPEN}
+      ariaLabel={tr('toggleConversationList')}
+      title={tr('toggleConversationList')}
+      dataTestId="show-conversation-list"
+      onClick={e => {
+        dispatch(sectionActions.setConversationListCollapsed(false));
+        // Enter calls onClick without an event, Space clicks with a detail of 0
+        const fromKeyboard = !e || e.detail === 0;
+        if (fromKeyboard) {
+          requestAnimationFrame(focusConversationList);
+        }
+      }}
+    />
   );
 }
 
@@ -115,8 +251,28 @@ function useDebugThemeSwitch() {
   useDebugKey({
     withCtrl: true,
     key: 't',
-    callback: handleThemeSwitch,
+    callback: debouncedHandleThemeSwitch,
   });
+}
+
+function useDebugToggleLocalizerKeys() {
+  const enabled = getFeatureFlagMemo('replaceLocalizedStringsWithKeys');
+  useDebugKey({
+    withCtrl: true,
+    key: 'l',
+    callback: () => setFeatureFlag('replaceLocalizedStringsWithKeys', !enabled),
+  });
+}
+
+function useDebugFocusScope() {
+  const debugFocusScope = getFeatureFlagMemo('debugFocusScope');
+  const focusScope = useFocusScope();
+
+  useEffect(() => {
+    if (debugFocusScope) {
+      window.log.debug(`[debugFocusScope] focus scope changed to`, focusScope);
+    }
+  }, [debugFocusScope, focusScope]);
 }
 
 function DebugMenuModalButton() {
@@ -134,10 +290,14 @@ function DebugMenuModalButton() {
   return (
     <SessionLucideIconButton
       iconSize="medium"
-      padding="var(--margins-lg)"
+      padding="var(--margins-md)"
       unicode={LUCIDE_ICONS_UNICODE.SQUARE_CODE}
       dataTestId="debug-menu-section"
-      onClick={() => {
+      onClick={e => {
+        if (e?.shiftKey) {
+          ipcRenderer.send('__qa_action');
+          return;
+        }
         dispatch(updateDebugMenuModal({}));
       }}
     />
@@ -187,8 +347,15 @@ export const ActionsPanel = () => {
 
   const fsTTL30sEnabled = getFeatureFlagMemo('fsTTL30s');
   useDebugThemeSwitch();
+  useDebugToggleLocalizerKeys();
+  useDebugFocusScope();
   useUpdateBadgeCount();
   usePeriodicFetchRevocationList();
+  useProStatusGateOnAppFocus();
+  useKeyboardShortcutsModalKeyboardShortcut();
+  useUserSettingsModalKeyboardShortcut();
+  useNewConversationKeyboardShortcut();
+  useToggleConversationListShortcut();
 
   useInterval(() => {
     if (!ourPrimaryConversation) {
@@ -233,36 +400,51 @@ export const ActionsPanel = () => {
   return (
     <>
       <LeftPaneSectionContainer data-testid="leftpane-section-container">
-        <StyledContainerAvatar
-          onClick={() => {
-            dispatch(userSettingsModal({ userSettingsPage: 'default' }));
-          }}
+        <Flex
+          $container={true}
+          $alignItems="center"
+          $flexGap="var(--margins-lg)"
+          $flexDirection="column"
         >
-          <Avatar
-            size={AvatarSize.S}
-            pubkey={ourNumber}
-            dataTestId="leftpane-primary-avatar"
-            imageDataTestId={`img-leftpane-primary-avatar`}
+          <StyledContainerAvatar
+            onClick={() => {
+              dispatch(userSettingsModal({ userSettingsPage: 'default' }));
+            }}
+            tabIndex={0}
+          >
+            <Avatar
+              size={AvatarSize.S}
+              pubkey={ourNumber}
+              dataTestId="leftpane-primary-avatar"
+              imageDataTestId={`img-leftpane-primary-avatar`}
+            />
+            <GearAvatarButton />
+          </StyledContainerAvatar>
+          {showDebugMenu ? <DebugMenuModalButton /> : null}
+        </Flex>
+        <FlexSpacer />
+        <Flex
+          $container={true}
+          $alignItems="center"
+          $flexGap="var(--margins-lg)"
+          $flexDirection="column"
+        >
+          <ShowConversationListButton />
+          <OnionStatusLight
+            handleClick={() => {
+              dispatch(onionPathModal({}));
+            }}
+            inActionPanel={true}
           />
-          <GearAvatarButton />
-        </StyledContainerAvatar>
-        {showDebugMenu ? <DebugMenuModalButton /> : null}
-        <OnionStatusLight
-          handleClick={() => {
-            dispatch(onionPathModal({}));
-          }}
-          inActionPanel={true}
-        />
-        <SessionLucideIconButton
-          margin="0 0 0 0"
-          iconSize="medium"
-          padding="var(--margins-lg)"
-          unicode={isDarkTheme ? LUCIDE_ICONS_UNICODE.MOON : LUCIDE_ICONS_UNICODE.SUN_MEDIUM}
-          dataTestId="theme-section"
-          onClick={() => {
-            void handleThemeSwitch();
-          }}
-        />
+          <SessionLucideIconButton
+            margin="0 0 0 0"
+            iconSize="medium"
+            padding="var(--margins-md)"
+            unicode={isDarkTheme ? LUCIDE_ICONS_UNICODE.MOON : LUCIDE_ICONS_UNICODE.SUN_MEDIUM}
+            dataTestId="theme-section"
+            onClick={debouncedHandleThemeSwitch}
+          />
+        </Flex>
       </LeftPaneSectionContainer>
     </>
   );

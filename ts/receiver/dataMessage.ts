@@ -29,6 +29,7 @@ import { ConversationTypeEnum } from '../models/types';
 import { ed25519Str } from '../session/utils/String';
 import { longOrNumberToNumber } from '../types/long/longOrNumberToNumber';
 import { buildPrivateProfileChangeFromSwarmDataMessage } from '../models/profile';
+import { isUsAnySogsFromCache } from '../session/apis/open_group_api/sogsv3/knownBlindedkeys';
 
 function cleanAttachment(attachment: SignalService.IAttachmentPointer) {
   return {
@@ -73,7 +74,7 @@ function cleanAttachments(decryptedDataMessage: SignalService.DataMessage) {
 }
 
 export function messageHasVisibleContent(message: SignalService.DataMessage) {
-  const { flags, body, attachments, quote, preview, openGroupInvitation, reaction } = message;
+  const { flags, body, attachments, quote, preview, communityInvitation, reaction } = message;
 
   return (
     !!flags ||
@@ -81,7 +82,7 @@ export function messageHasVisibleContent(message: SignalService.DataMessage) {
     !isEmpty(attachments) ||
     !isEmpty(quote) ||
     !isEmpty(preview) ||
-    !isEmpty(openGroupInvitation) ||
+    !isEmpty(communityInvitation) ||
     !isEmpty(reaction)
   );
 }
@@ -298,7 +299,7 @@ async function handleSwarmMessage(
     // this call has to be made inside the queueJob!
     // We handle reaction DataMessages separately
     if (!convoToAddMessageTo.isOpenGroupV2() && rawDataMessage.reaction) {
-      await Reactions.handleMessageReaction({
+      const addedToMessage = await Reactions.handleMessageReaction({
         reaction: rawDataMessage.reaction,
         sender: msgModel.get('source'),
         you: isUsFromCache(msgModel.get('source')),
@@ -307,10 +308,22 @@ async function handleSwarmMessage(
       if (
         convoToAddMessageTo.isPrivate() &&
         msgModel.get('unread') &&
-        rawDataMessage.reaction.action === Action.REACT
+        rawDataMessage.reaction.action === Action.REACT &&
+        addedToMessage
       ) {
         msgModel.setKey('reaction', rawDataMessage.reaction as Reaction);
-        convoToAddMessageTo.throttledNotify(msgModel);
+        // we want to notify if the
+        // - the user who reacted is not us
+        // - the user that sent the original message was us.
+        const originalMsgSenderIsUs = isUsAnySogsFromCache(addedToMessage.getSource());
+
+        // msgModel is the react itself in this case, i.e. a message that is not saved to the DB with only the reaction.
+        // We update addedToMessage with the react details.
+        const reactSenderIsUs = isUsAnySogsFromCache(msgModel.getSource());
+
+        if (originalMsgSenderIsUs && !reactSenderIsUs) {
+          convoToAddMessageTo.throttledNotify(msgModel);
+        }
       }
 
       return;
@@ -332,5 +345,16 @@ async function handleSwarmMessage(
       toRegularMessage(rawDataMessage),
       decodedEnvelope
     );
+
+    // A copy of a message we sent, arriving from one of our other devices, is still a message we sent,
+    // so it counts here as it would have on the device that composed it. This is the only path that
+    // sees it: that device counts on its own send success, which this one never observes.
+    //
+    // Safe from double counting on the device that did compose it, because its own copy is dropped as a
+    // duplicate above, before this runs — and the counted flag lives on the message, so the record
+    // created here is a different one and starts uncounted.
+    if (msgModel.get('type') === 'outgoing') {
+      await msgModel.addProFeaturesToStats();
+    }
   });
 }

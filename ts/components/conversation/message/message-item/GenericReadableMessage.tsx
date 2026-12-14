@@ -1,53 +1,58 @@
-import { isNil, isString, toNumber } from 'lodash';
-import { MouseEvent, useCallback, useEffect, useState } from 'react';
+import type { HTMLProps } from 'react';
 import clsx from 'clsx';
-
-import { contextMenu } from 'react-contexify';
-import { useSelector } from 'react-redux';
 import styled, { keyframes } from 'styled-components';
-import { useIsDetailMessageView } from '../../../../contexts/isDetailViewContext';
 import { MessageRenderingProps } from '../../../../models/messageType';
-import { ConvoHub } from '../../../../session/conversations';
-import { StateType } from '../../../../state/reducer';
-import { useMessageSelected } from '../../../../state/selectors';
-import { getGenericReadableMessageSelectorProps } from '../../../../state/selectors/conversations';
+import {
+  useMessageDirectionIncoming,
+  useMessageIsControlMessage,
+  useMessageType,
+} from '../../../../state/selectors';
 import { MessageContentWithStatuses } from '../message-content/MessageContentWithStatus';
 import { StyledMessageReactionsContainer } from '../message-content/MessageReactions';
-import {
-  useIsMessageSelectionMode,
-  useSelectedIsBlocked,
-} from '../../../../state/selectors/selectedConversation';
+import { type UIMessageType } from '../../../../state/ducks/conversations';
+import type { WithMessageId } from '../../../../session/types/with';
+import { CommunityInvitation } from './CommunityInvitation';
+import { DataExtractionNotification } from './DataExtractionNotification';
+import { TimerNotification } from '../../TimerNotification';
+import { GroupUpdateMessage } from './GroupUpdateMessage';
+import { CallNotification } from './notification-bubble/CallNotification';
+import { InteractionNotification } from './InteractionNotification';
+import { MessageRequestResponse } from './MessageRequestResponse';
+import { useIsDetailMessageView } from '../../../../contexts/isDetailViewContext';
+import { MESSAGE_LIST_MESSAGE_PADDING_PX } from '../../SessionMessagesList';
 
 export type GenericReadableMessageSelectorProps = Pick<
   MessageRenderingProps,
-  | 'direction'
-  | 'conversationType'
-  | 'receivedAt'
-  | 'isUnread'
-  | 'convoId'
-  | 'isDeleted'
-  | 'isKickedFromGroup'
+  'direction' | 'convoId' | 'isKickedFromGroup'
 >;
-
-type Props = {
-  messageId: string;
-  ctxMenuID: string;
-};
 
 const highlightedMessageAnimation = keyframes`
   1% { background-color: var(--primary-color); }
 `;
 
-const StyledReadableMessage = styled.div<{
-  selected: boolean;
-  $isDetailView: boolean;
-  $isRightClicked: boolean;
-}>`
+type StyledReadableMessageProps = {
+  selected?: boolean;
+  $isDetailView?: boolean;
+  $focusedKeyboard?: boolean;
+  $forceFocusStyle?: boolean;
+  $isIncoming?: boolean;
+  $isControlMessage?: boolean;
+};
+
+export const StyledReadableMessage = styled.div<StyledReadableMessageProps>`
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: ${props => (props.$isIncoming ? 'flex-start' : 'flex-end')};
   width: 100%;
   letter-spacing: 0.03rem;
-  padding: ${props => (props.$isDetailView ? '0' : 'var(--margins-xs) var(--margins-lg) 0')};
+  padding-left: ${props =>
+    props.$isDetailView || props.$isIncoming || props.$isControlMessage
+      ? 0
+      : 'min(25%, calc(100% - 460px));'}; // Note: we this min to allow a message with two attachments to be displayed fully
+  padding-right: ${props =>
+    props.$isDetailView || !props.$isIncoming || props.$isControlMessage
+      ? 0
+      : 'min(25%, calc(100% - 460px));'}; // Note: we this min to allow a message with two attachments to be displayed fully
 
   &.message-highlighted {
     animation: ${highlightedMessageAnimation} var(--duration-message-highlight) ease-in-out;
@@ -58,102 +63,97 @@ const StyledReadableMessage = styled.div<{
   }
 
   ${props =>
-    !props.selected &&
-    props.$isRightClicked &&
-    `background-color: var(--conversation-tab-background-selected-color);`}
+    props.$focusedKeyboard
+      ? `&:focus-visible {
+    background-color: var(--conversation-tab-background-selected-color);
+  }`
+      : ''}
+
+  ${props =>
+    props.$forceFocusStyle
+      ? 'background-color: var(--conversation-tab-background-selected-color);'
+      : ''}
 `;
 
-export const GenericReadableMessage = (props: Props) => {
+const StyledMessageContentContainer = styled.div<{ $isIncoming: boolean; $isDetailView?: boolean }>`
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: ${props => (props.$isIncoming ? 'flex-start' : 'flex-end')};
+  padding-left: ${props => (props.$isDetailView ? '0' : MESSAGE_LIST_MESSAGE_PADDING_PX)};
+  padding-right: ${props => (props.$isDetailView ? '0' : MESSAGE_LIST_MESSAGE_PADDING_PX)};
+  width: 100%;
+  line-height: 1.4;
+`;
+
+function getMessageComponent(messageType: UIMessageType) {
+  switch (messageType) {
+    case 'community-invitation':
+      return CommunityInvitation;
+    case 'data-extraction-notification':
+      return DataExtractionNotification;
+    case 'timer-update-notification':
+      return TimerNotification;
+    case 'group-update-notification':
+      return GroupUpdateMessage;
+    case 'call-notification':
+      return CallNotification;
+    case 'interaction-notification':
+      return InteractionNotification;
+    case 'message-request-response':
+      return MessageRequestResponse;
+    case 'regular-message':
+    case 'unsupported-message':
+      return MessageContentWithStatuses;
+    default:
+      return null;
+  }
+}
+
+type GenericReadableMessageProps = Partial<
+  HTMLProps<HTMLDivElement> & Omit<StyledReadableMessageProps, '$isDetailView'> & WithMessageId
+>;
+
+export const GenericReadableMessage = ({
+  ref,
+  messageId,
+  selected,
+  children,
+  ...rest
+}: GenericReadableMessageProps) => {
+  const messageType = useMessageType(messageId);
   const isDetailView = useIsDetailMessageView();
+  const isControlMessage = useMessageIsControlMessage(messageId);
+  const isIncoming = useMessageDirectionIncoming(messageId, isDetailView);
 
-  const { ctxMenuID, messageId } = props;
-
-  const [enableReactions, setEnableReactions] = useState(true);
-
-  const msgProps = useSelector((state: StateType) =>
-    getGenericReadableMessageSelectorProps(state, props.messageId)
-  );
-
-  const isMessageSelected = useMessageSelected(props.messageId);
-  const selectedIsBlocked = useSelectedIsBlocked();
-
-  const multiSelectMode = useIsMessageSelectionMode();
-
-  const [isRightClicked, setIsRightClicked] = useState(false);
-  const onMessageLoseFocus = useCallback(() => {
-    if (isRightClicked) {
-      setIsRightClicked(false);
-    }
-  }, [isRightClicked]);
-
-  const handleContextMenu = useCallback(
-    (e: MouseEvent<HTMLElement>) => {
-      // this is quite dirty but considering that we want the context menu of the message to show on click on the attachment
-      // and the context menu save attachment item to save the right attachment I did not find a better way for now.
-
-      // Note: If you change this, also make sure to update the `saveAttachment()` in MessageContextMenu.tsx
-      const enableContextMenu =
-        !selectedIsBlocked && !multiSelectMode && !msgProps?.isKickedFromGroup;
-      const attachmentIndexStr = (e?.target as any)?.parentElement?.getAttribute?.(
-        'data-attachmentindex'
-      );
-      const attachmentIndex =
-        isString(attachmentIndexStr) && !isNil(toNumber(attachmentIndexStr))
-          ? toNumber(attachmentIndexStr)
-          : 0;
-      if (enableContextMenu) {
-        contextMenu.hideAll();
-        contextMenu.show({
-          id: ctxMenuID,
-          event: e,
-          props: {
-            dataAttachmentIndex: attachmentIndex,
-          },
-        });
-      }
-      setIsRightClicked(enableContextMenu);
-    },
-    [selectedIsBlocked, ctxMenuID, multiSelectMode, msgProps?.isKickedFromGroup]
-  );
-
-  useEffect(() => {
-    if (msgProps?.convoId) {
-      const conversationModel = ConvoHub.use().get(msgProps?.convoId);
-      if (conversationModel) {
-        setEnableReactions(conversationModel.hasReactions());
-      }
-    }
-  }, [msgProps?.convoId]);
-
-  useEffect(() => {
-    document.addEventListener('click', onMessageLoseFocus);
-
-    return () => {
-      document.removeEventListener('click', onMessageLoseFocus);
-    };
-  }, [onMessageLoseFocus]);
-
-  if (!msgProps) {
+  if (!messageId || !messageType) {
     return null;
   }
 
-  const selected = isMessageSelected || false;
+  const CmpToRender = getMessageComponent(messageType);
+
+  if (!CmpToRender) {
+    throw new Error(`Couldn't find a component for message type ${messageType}`);
+  }
 
   return (
     <StyledReadableMessage
-      selected={selected}
-      $isDetailView={isDetailView}
-      $isRightClicked={isRightClicked}
+      ref={ref}
       className={clsx(selected ? 'message-selected' : undefined)}
-      onContextMenu={handleContextMenu}
-      key={`readable-message-${messageId}`}
+      selected={selected}
+      $isIncoming={isIncoming}
+      $isControlMessage={isControlMessage}
+      {...rest}
+      $isDetailView={isDetailView}
     >
-      <MessageContentWithStatuses
-        ctxMenuID={ctxMenuID}
-        messageId={messageId}
-        dataTestId={'message-content'}
-        enableReactions={enableReactions}
-      />
+      <StyledMessageContentContainer
+        $isIncoming={isIncoming}
+        $isDetailView={isDetailView}
+        data-testid="message-container"
+      >
+        <CmpToRender messageId={messageId} />
+        {children}
+      </StyledMessageContentContainer>
     </StyledReadableMessage>
   );
 };

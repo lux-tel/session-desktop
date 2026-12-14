@@ -15,6 +15,7 @@ import {
   InteractionNotificationType,
 } from '../state/ducks/types';
 import type { SignalService } from '../protobuf';
+import type { Quote } from '../session/messages/outgoing/visibleMessage/VisibleMessage';
 
 export type MessageModelType = 'incoming' | 'outgoing';
 
@@ -27,9 +28,13 @@ type SharedMessageAttributes = {
    */
   source: string;
   /**
-   * the quoted details
+   * The quoted message. We only need a timestamp to find the corresponding message in the DB.
+   * - We already know it is in the current conversation
+   * - We assume there are no two messages timestamps to the millisecond from the same (or different) author in the same conversation.
+   *
+   * But because, a quoted reference not found should still display the author, we also need keep the author here. We just don't use it for lookup
    */
-  quote?: any;
+  quote?: Quote;
   received_at?: number;
   sent_at?: number;
   /**
@@ -48,7 +53,7 @@ type SharedMessageAttributes = {
   expirationTimerUpdate?: ExpirationTimerUpdate;
   type: MessageModelType;
   group_update?: MessageGroupUpdate;
-  groupInvitation?: { url: string | undefined; name: string } | undefined;
+  groupInvitation?: { url: string; name: string } | undefined;
   attachments?: any;
   conversationId: string;
   errors?: string;
@@ -92,7 +97,7 @@ type SharedMessageAttributes = {
   /**
    * This field is used for unsending messages and used in sending unsend message requests.
    */
-  isDeleted?: boolean;
+  isDeleted?: MessageDeletedType;
 
   callNotificationType?: CallNotificationType;
 
@@ -100,6 +105,12 @@ type SharedMessageAttributes = {
    * This is used when a user has performed an interaction (hiding, leaving, etc.) on a conversation. At the moment, this is only used for showing interaction errors.
    */
   interactionNotification?: InteractionNotificationType;
+
+  /**
+   * Set on the placeholder for a message whose type this client doesn't know. The message itself is
+   * retained in the `unsupported_message` table so a newer version can replace this placeholder.
+   */
+  unsupportedMessage?: boolean;
 };
 
 /**
@@ -157,6 +168,15 @@ type NotSharedMessageAttributes = {
    * This is a string, because bigints cannot be sent over ipc.
    */
   proProfileBitset?: string;
+
+  /**
+   * Set once this message's Pro features have been added to the lifetime stats.
+   *
+   * The stats count messages, not send attempts, so the increment has to happen when a send succeeds
+   * and exactly once however many times that success is reported. `sent` cannot carry that: the failure
+   * handler sets it too, deliberately, and records the failure in `errors` instead.
+   */
+  proStatsCounted?: boolean;
 };
 
 export type MessageAttributes = SharedMessageAttributes & NotSharedMessageAttributes;
@@ -168,15 +188,24 @@ export type MessageAttributes = SharedMessageAttributes & NotSharedMessageAttrib
 export type MessageAttributesOptionals = SharedMessageAttributes &
   Partial<NotSharedMessageAttributes>;
 
-export interface MessageRequestResponseMsg {
-  source: string;
-  isApproved: boolean;
-}
-
 export enum MessageDirection {
   outgoing = 'outgoing',
   incoming = 'incoming',
   any = '%',
+}
+
+/**
+ * The types of deletion of a message are:
+ * - 0: the message is not deleted
+ * - 1: the message is deleted globally
+ * - 2: the message is deleted locally
+ *
+ * @see `MessageDeletedType`
+ */
+export enum MessageDeletedType {
+  notDeleted = 0,
+  deletedGlobally = 1,
+  deletedLocally = 2,
 }
 
 export type DataExtractionNotificationMsg = {

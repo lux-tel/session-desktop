@@ -17,7 +17,6 @@ import {
 } from 'lodash';
 
 import { DisappearingMessageConversationModeType } from 'libsession_util_nodejs';
-import { v4 } from 'uuid';
 import { SignalService } from '../protobuf';
 import { ConvoHub } from '../session/conversations';
 import { ClosedGroupV2VisibleMessage } from '../session/messages/outgoing/visibleMessage/ClosedGroupVisibleMessage';
@@ -28,11 +27,14 @@ import { MessageModel } from './message';
 import { MessageAttributesOptionals, type MessageAttributes } from './messageType';
 
 import { Data } from '../data/data';
+import { refreshSentFiveMessages } from '../util/sentFiveMessages';
 import { OpenGroupUtils } from '../session/apis/open_group_api/utils';
 import { getOpenGroupV2FromConversationId } from '../session/apis/open_group_api/utils/OpenGroupUtils';
-import { ExpirationTimerUpdateMessage } from '../session/messages/outgoing/controlMessage/ExpirationTimerUpdateMessage';
+import {
+  ExpirationTimerUpdateMessage,
+  type ExpirationTimerUpdateMessageParams,
+} from '../session/messages/outgoing/controlMessage/ExpirationTimerUpdateMessage';
 import { TypingMessage } from '../session/messages/outgoing/controlMessage/TypingMessage';
-import { CommunityInvitationMessage } from '../session/messages/outgoing/visibleMessage/CommunityInvitationMessage';
 import { OpenGroupVisibleMessage } from '../session/messages/outgoing/visibleMessage/OpenGroupVisibleMessage';
 import {
   VisibleMessage,
@@ -117,7 +119,7 @@ import {
   getSubscriberCountOutsideRedux,
 } from '../state/selectors/sogsRoomInfo'; // decide it it makes sense to move this to a redux slice?
 
-import { handleAcceptConversationRequest } from '../interactions/conversationInteractions';
+import { handleAcceptConversationRequestWithoutConfirm } from '../interactions/conversationInteractions';
 import { DisappearingMessages } from '../session/disappearing_messages';
 import { GroupUpdateInfoChangeMessage } from '../session/messages/outgoing/controlMessage/group_v2/to_group/GroupUpdateInfoChangeMessage';
 import { FetchMsgExpirySwarm } from '../session/utils/job_runners/jobs/FetchMsgExpirySwarmJob';
@@ -149,11 +151,11 @@ import type { LastMessageStatusType } from '../state/ducks/types';
 import { OutgoingUserProfile } from '../types/message';
 import { privateSet, privateSetKey } from './modelFriends';
 import { ProFeatures, ProMessageFeature } from './proMessageFeature';
-import {
-  getCachedUserConfig,
-  UserConfigWrapperActions,
-} from '../webworker/workers/browser/libsession/libsession_worker_userconfig_interface';
+import { UserConfigWrapperActions } from '../webworker/workers/browser/libsession/libsession_worker_userconfig_interface';
 import { ProRevocationCache } from '../session/revocation_list/pro_revocation_list';
+import { currentUserProofIsValid } from '../session/utils/ProAccess';
+import { uuidV4 } from '../util/uuid';
+import { pushQuotedMessageToStoreIfNeeded } from '../receiver/queuedJob';
 
 type InMemoryConvoInfos = {
   mentionedUs: boolean;
@@ -446,6 +448,11 @@ export class ConversationModel extends Model<ConversationAttributes> {
       toRet.avatarPath = proOrNotAvatarPath;
     }
 
+    const avatarPointer = this.getAvatarPointer();
+    if (avatarPointer) {
+      toRet.avatarPointer = avatarPointer;
+    }
+
     if (this.getExpirationMode()) {
       toRet.expirationMode = this.getExpirationMode();
     }
@@ -644,12 +651,13 @@ export class ConversationModel extends Model<ConversationAttributes> {
 
     return {
       author: msgSource,
-      id: `${quotedMessage.get('sent_at')}` || '',
-      // NOTE we send the entire body to be consistent with the other platforms
+      // NOTE we don't send this anymore. But we need this for the reply in the composition box
       text: body,
       attachments: quotedAttachments,
-      timestamp: quotedMessage.get('sent_at') || 0,
+      referencedMessageSentAt: quotedMessage.get('sent_at') || 0,
       convoId: this.id,
+      id: quotedMessage.id,
+      quotedAt: Date.now(),
     };
   }
 
@@ -658,118 +666,6 @@ export class ConversationModel extends Model<ConversationAttributes> {
       throw new Error('tried to run toOpenGroup for not public group v2');
     }
     return getOpenGroupV2FromConversationId(this.id);
-  }
-
-  public async sendReactionJob(sourceMessage: MessageModel, reaction: Reaction) {
-    try {
-      const destination = this.id;
-
-      const sentAt = sourceMessage.get('sent_at');
-      if (!sentAt) {
-        throw new Error('sendReactMessageJob() sent_at must be set.');
-      }
-      const expireTimer = this.getExpireTimer();
-      const expirationType = DisappearingMessages.changeToDisappearingMessageType(
-        this,
-        expireTimer,
-        this.getExpirationMode()
-      );
-      const body = '';
-      const chatMessageParams: VisibleMessageParams = {
-        body,
-        // we need to use a new timestamp here, otherwise android&iOS will consider this message as a duplicate and drop the synced reaction
-        createAtNetworkTimestamp: NetworkTime.now(),
-        reaction,
-        userProfile: await UserUtils.getOurProfile(),
-        outgoingProMessageDetails: await UserUtils.getOutgoingProMessageDetails({
-          utf16: body,
-        }),
-        expirationType,
-        expireTimer,
-      };
-
-      if (PubKey.isBlinded(this.id)) {
-        window.log.info('Sending a blinded message react to this user: ', this.id);
-        await this.sendBlindedMessageRequest(chatMessageParams);
-        return;
-      }
-
-      // handleAcceptConversationRequest will take care of sending response depending on the type of conversation, if needed
-      await handleAcceptConversationRequest({
-        convoId: this.id,
-        approvalMessageTimestamp: NetworkTime.now() - 100,
-      });
-
-      if (this.isOpenGroupV2()) {
-        // communities have no expiration timer support, so enforce it here.
-        chatMessageParams.expirationType = 'unknown';
-        chatMessageParams.expireTimer = 0;
-
-        const chatMessageOpenGroupV2 = new OpenGroupVisibleMessage(chatMessageParams);
-        const roomInfos = this.toOpenGroupV2();
-        if (!roomInfos) {
-          throw new Error('Could not find this room in db');
-        }
-        const openGroup = OpenGroupData.getV2OpenGroupRoom(this.id);
-        const blinded = Boolean(roomHasBlindEnabled(openGroup));
-
-        // send with blinding if we need to
-        await MessageQueue.use().sendToOpenGroupV2({
-          message: chatMessageOpenGroupV2,
-          roomInfos,
-          blinded,
-          filesToLink: [],
-        });
-        return;
-      }
-
-      const destinationPubkey = new PubKey(destination);
-
-      if (this.isPrivate()) {
-        const chatMessageMe = new VisibleMessage({
-          ...chatMessageParams,
-          syncTarget: this.id,
-        });
-        await MessageQueue.use().sendSyncMessage({
-          namespace: SnodeNamespaces.Default,
-          message: chatMessageMe,
-        });
-
-        const chatMessagePrivate = new VisibleMessage(chatMessageParams);
-
-        await MessageQueue.use().sendToPubKey(
-          destinationPubkey,
-          chatMessagePrivate,
-          SnodeNamespaces.Default
-        );
-        await Reactions.handleMessageReaction({
-          reaction,
-          sender: UserUtils.getOurPubKeyStrFromCache(),
-          you: true,
-        });
-        return;
-      }
-
-      if (this.isClosedGroupV2()) {
-        // we need the return await so that errors are caught in the catch {}
-        await this.sendMessageToGroupV2(chatMessageParams);
-        await Reactions.handleMessageReaction({
-          reaction,
-          sender: UserUtils.getOurPubKeyStrFromCache(),
-          you: true,
-        });
-        return;
-      }
-
-      if (this.isClosedGroup()) {
-        // legacy groups are readonly
-        return;
-      }
-
-      throw new TypeError(`Invalid conversation type: '${this.get('type')}'`);
-    } catch (e) {
-      window.log.error(`Reaction job failed id:${reaction.id} error:`, e);
-    }
   }
 
   /**
@@ -809,7 +705,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
 
   /**
    * When you have accepted another users message request
-   * Note: you shouldn't need to use this directly. Instead use `handleAcceptConversationRequest()`
+   * Note: you shouldn't need to use this directly. Instead use `handleAcceptConversationRequestWithoutConfirm()`
    */
   public async addOutgoingApprovalMessage(timestamp: number) {
     const msg = await this.addSingleOutgoingMessage({
@@ -841,7 +737,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
   /**
    * Sends an accepted message request response to a private chat
    * Currently, we never send anything for denied message requests.
-   * Note: you shouldn't need to use this directly. Instead use `handleAcceptConversationRequest()`
+   * Note: you shouldn't need to use this directly. Instead use `handleAcceptConversationRequestWithoutConfirm()`
    */
   public async sendMessageRequestResponse(msg: MessageModel) {
     if (!this.isPrivate()) {
@@ -852,9 +748,10 @@ export class ConversationModel extends Model<ConversationAttributes> {
       utf16: undefined,
     });
     const messageRequestResponseParams: MessageRequestResponseParams = {
-      createAtNetworkTimestamp: NetworkTime.now(),
+      createAtNetworkTimestamp: msg.get('sent_at') ?? NetworkTime.now(),
       userProfile: await UserUtils.getOurProfile(),
       outgoingProMessageDetails,
+      dbMessageIdentifier: msg.id,
     };
 
     await msg.applyProFeatures(outgoingProMessageDetails);
@@ -892,26 +789,18 @@ export class ConversationModel extends Model<ConversationAttributes> {
     }
 
     if (this.isMe()) {
-      // The logic for the pro proof for ourselves is coming from libsession.
-      const proProof = getCachedUserConfig().proConfig?.proProof;
-      if (!proProof) {
-        return false;
-      }
-      if (ProRevocationCache.isB64HashRevoked(proProof.genIndexHashB64)) {
-        // `false` because the proof is not valid (revoked)
-        return false;
-      }
-      // if now() is before the proof's expiry, it is not expired yet
-      return NetworkTime.nowTs().isBeforeMs({ ms: proProof.expiryMs });
+      // Our own entitlement is ACCESS, and there is one function for it — the send path asks the same
+      // question and must not be able to answer it differently.
+      return currentUserProofIsValid();
     }
 
     const proDetails = this.dbContactProDetails();
-    if (!proDetails || !proDetails.proExpiryTsMs || !proDetails.proGenIndexHashB64) {
+    if (!proDetails || !proDetails.proExpiryTsMs || !proDetails.proRevocationTagB64) {
       return false;
     }
 
-    // make sure that genIndexHash was not revoked first
-    if (ProRevocationCache.isB64HashRevoked(proDetails.proGenIndexHashB64)) {
+    // make sure that revocation tag was not revoked first
+    if (ProRevocationCache.isB64HashEffectivelyRevoked(proDetails.proRevocationTagB64)) {
       // `false` because the proof is not valid (revoked)
       return false;
     }
@@ -950,7 +839,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
   }
 
   public async sendMessage(msg: SendMessageType) {
-    const { attachments, body, groupInvitation, preview, quote } = msg;
+    const { attachments, body, communityInvitation, preview, quote } = msg;
     this.clearTypingTimers();
     const networkTimestamp = NetworkTime.now();
 
@@ -980,7 +869,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
       ),
       expireTimer: this.getExpireTimer(),
       serverTimestamp: this.isOpenGroupV2() ? networkTimestamp : undefined,
-      groupInvitation,
+      groupInvitation: communityInvitation,
     });
 
     // We're offline!
@@ -992,6 +881,14 @@ export class ConversationModel extends Model<ConversationAttributes> {
       await this.commit();
 
       return;
+    }
+
+    // await messageModel.commit();
+    if (quote) {
+      await pushQuotedMessageToStoreIfNeeded({
+        author: quote.author,
+        id: quote.timestamp,
+      });
     }
 
     this.setLastMessage(messageModel.getNotificationText());
@@ -1022,7 +919,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
     }
 
     void this.queueJob(async () => {
-      await this.sendReactionJob(sourceMessage, reaction);
+      await this.sendMessageJob(sourceMessage, reaction);
     });
   }
 
@@ -1169,7 +1066,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
     message.setExpireTimer(expireTimer);
 
     if (!message.id) {
-      message.setId(v4());
+      message.setId(uuidV4());
     }
 
     if (this.isActive()) {
@@ -1217,8 +1114,8 @@ export class ConversationModel extends Model<ConversationAttributes> {
     // Below is the "sending the update to the conversation" part.
     // We would have returned if that message sending part was not needed
     //
-    const expireUpdate = {
-      identifier: message.id,
+    const expireUpdate: ExpirationTimerUpdateMessageParams = {
+      dbMessageIdentifier: message.id,
       createAtNetworkTimestamp,
       expirationType,
       expireTimer,
@@ -1267,7 +1164,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
             typeOfChange: SignalService.GroupUpdateInfoChangeMessage.Type.DISAPPEARING_MESSAGES,
             ...expireUpdate,
             groupPk: this.id,
-            identifier: message.id,
+            dbMessageIdentifier: message.id,
             sodium: await getSodiumRenderer(),
             secretKey: group.secretKey,
             updatedExpirationSeconds: expireUpdate.expireTimer,
@@ -1340,7 +1237,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
       }
     }
 
-    return this.addSingleMessage({
+    const added = await this.addSingleMessage({
       ...messageAttributes,
       conversationId: this.id,
       source: sender,
@@ -1349,6 +1246,12 @@ export class ConversationModel extends Model<ConversationAttributes> {
       unread: READ_MESSAGE_STATE.read, // an outgoing message must be already read
       received_at: messageAttributes.sent_at, // make sure to set a received_at timestamp for an outgoing message, so the order are right.
     });
+    if (!this.isOpenGroupV2()) {
+      // Control messages (group updates, timer changes, calls) have neither.
+      const visible = Boolean(messageAttributes.body) || !isEmpty(messageAttributes.attachments);
+      void refreshSentFiveMessages({ justSent: visible });
+    }
+    return added;
   }
 
   public async addSingleIncomingMessage(
@@ -1414,6 +1317,8 @@ export class ConversationModel extends Model<ConversationAttributes> {
 
     // otherwise, do it the slow and expensive way
     await this.markConversationReadBouncy({ newestUnreadDate: Date.now() });
+    await this.markAsUnread(false, false);
+    await this.commit();
   }
 
   public getUsInThatConversation() {
@@ -1438,6 +1343,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
     const receiptMessage = new ReadReceiptMessage({
       createAtNetworkTimestamp: NetworkTime.now(),
       timestamps,
+      dbMessageIdentifier: uuidV4(),
     });
 
     const device = new PubKey(this.id);
@@ -1822,11 +1728,11 @@ export class ConversationModel extends Model<ConversationAttributes> {
     ) {
       return null;
     }
-    const proGenIndexHashB64 = this.get('proGenIndexHashB64');
+    const proRevocationTagB64 = this.get('proRevocationTagB64');
     const proExpiryTsMs = this.get('proExpiryTsMs');
     const bitsetProFeatures = this.get('bitsetProFeatures');
     return {
-      proGenIndexHashB64,
+      proRevocationTagB64,
       proExpiryTsMs,
       bitsetProFeatures,
     };
@@ -2136,17 +2042,6 @@ export class ConversationModel extends Model<ConversationAttributes> {
         ? this.getFallbackAvatarInProfilePath()
         : this.getAvatarInProfilePath();
 
-    // window.log.debug(
-    //   `getProOrNotAvatarPath for ${ed25519Str(this.id)}: `,
-    //   JSON.stringify({
-    //     proAvailable,
-    //     validCurrentProof: this.hasValidCurrentProProof(),
-    //     avatarInProfilePath: this.getAvatarInProfilePath(),
-    //     fallbackAvatarInProfilePath: this.getFallbackAvatarInProfilePath(),
-    //     avatarPicked,
-    //   })
-    // );
-
     return avatarPicked;
   }
 
@@ -2221,11 +2116,9 @@ export class ConversationModel extends Model<ConversationAttributes> {
       const mentions = text?.match(regex) || ([] as Array<string>);
       const mentionMe = mentions && mentions.some(m => isUsAnySogsFromCache(m.slice(1)));
 
-      const quotedMessageAuthor = message.get('quote')?.author;
+      const quotedMessageAuthorIsUs = await message.getQuotedMessageAuthorIsUs();
 
-      const isReplyToOurMessage =
-        quotedMessageAuthor && UserUtils.isUsFromCache(quotedMessageAuthor);
-      if (!mentionMe && !isReplyToOurMessage) {
+      if (!mentionMe && !quotedMessageAuthorIsUs) {
         window?.log?.info(
           'notifications disabled for non mentions or reply for convo',
           conversationId
@@ -2366,15 +2259,19 @@ export class ConversationModel extends Model<ConversationAttributes> {
     return [];
   }
 
-  private async sendMessageJob(message: MessageModel) {
+  private async sendMessageJob(message: MessageModel, reaction?: Reaction) {
+    const isReaction = !!reaction;
     try {
-      const { body, attachments, preview, quote, fileIdsToLink } = await message.uploadData();
+      const { body, attachments, preview, quote, fileIdsToLink } = isReaction
+        ? { fileIdsToLink: [] }
+        : await message.uploadData();
       const { id } = message;
       const destination = this.id;
 
-      const sentAt = message.get('sent_at'); // this is used to store the timestamp when we tried sending that message, it should be set by the caller
+      // this is used to store the timestamp when we tried sending that message, it should be set by the caller
+      const sentAt = message.get('sent_at');
       if (!sentAt) {
-        throw new Error('sendMessageJob() sent_at is not set.');
+        throw new Error('sendMessageJob() sent_at must be set.');
       }
       const networkTimestamp = NetworkTime.now();
 
@@ -2382,39 +2279,52 @@ export class ConversationModel extends Model<ConversationAttributes> {
       await this.unhideIfNeeded(true);
 
       const outgoingProMessageDetails = await UserUtils.getOutgoingProMessageDetails({
-        utf16: body,
+        utf16: body ?? '',
       });
 
       // TODO break down those functions  (sendMessage and retrySend into smaller functions and narrow the VisibleMessageParams to preview, etc. with checks of types)
       // an OpenGroupV2 message is just a visible message
+
       const chatMessageParams: VisibleMessageParams = {
-        body,
-        identifier: id,
-        createAtNetworkTimestamp: networkTimestamp,
+        body: body ?? '',
+        dbMessageIdentifier: isReaction ? uuidV4() : id,
+        // We need to use a new timestamp here, otherwise android & iOS will
+        // consider this message as a duplicate and drop the synced reaction
+        createAtNetworkTimestamp: isReaction ? NetworkTime.now() : networkTimestamp,
+        reaction,
         attachments,
-        expirationType: message.getExpirationType() ?? 'unknown', // Note we assume that the caller used a setting allowed for that conversation when building it. Here we just send it.
-        expireTimer: message.getExpireTimerSeconds(),
+        // Note we assume that the caller used a setting allowed for that conversation when building it. Here we just send it.
         preview: preview ? [preview] : [],
         quote,
         userProfile: await UserUtils.getOurProfile(),
         outgoingProMessageDetails,
+        expirationType: message.getExpirationType() ?? 'unknown',
+        expireTimer: message.getExpireTimerSeconds(),
       };
 
-      await message.applyProFeatures(outgoingProMessageDetails);
+      if (!isReaction) {
+        await message.applyProFeatures(outgoingProMessageDetails);
+      }
 
       if (PubKey.isBlinded(this.id)) {
-        window.log.info('Sending a blinded message to this user: ', this.id);
+        window.log.info(
+          `Sending a blinded message to this convo ${ed25519Str(this.id)}. isReact? ${isReaction}`
+        );
         await this.sendBlindedMessageRequest(chatMessageParams);
         return;
       }
 
-      // handleAcceptConversationRequest will take care of sending response depending on the type of conversation
-      await handleAcceptConversationRequest({
+      // handleAcceptConversationRequestWithoutConfirm will take care of sending response depending on the type of conversation, if needed
+      await handleAcceptConversationRequestWithoutConfirm({
         convoId: this.id,
-        approvalMessageTimestamp: NetworkTime.now() - 100,
+        approvalMessageTimestamp: isReaction ? NetworkTime.now() - 100 : networkTimestamp - 100,
       });
 
       if (this.isOpenGroupV2()) {
+        // communities have no expiration timer support, so enforce it here.
+        chatMessageParams.expirationType = 'unknown';
+        chatMessageParams.expireTimer = 0;
+
         const chatMessageOpenGroupV2 = new OpenGroupVisibleMessage(chatMessageParams);
         const roomInfos = this.toOpenGroupV2();
         if (!roomInfos) {
@@ -2434,53 +2344,61 @@ export class ConversationModel extends Model<ConversationAttributes> {
       const destinationPubkey = new PubKey(destination);
 
       if (this.isPrivate()) {
-        if (this.isMe()) {
-          if (this.matchesDisappearingMode('deleteAfterRead')) {
-            throw new Error('Note to Self disappearing messages must be deleteAfterSend');
-          }
-          chatMessageParams.syncTarget = this.id;
-          const chatMessageMe = new VisibleMessage(chatMessageParams);
+        const communityInvitation = message.getCommunityInvitation();
+        if (communityInvitation && communityInvitation.url && communityInvitation.name) {
+          chatMessageParams.communityInvitation = communityInvitation;
+        }
 
+        const chatMessageParamsSync = { ...chatMessageParams, syncTarget: this.id };
+        const chatMessageSync = new VisibleMessage(chatMessageParamsSync);
+
+        if (this.isMe()) {
+          if (isReaction) {
+            await Reactions.handleMessageReaction({
+              reaction,
+              sender: UserUtils.getOurPubKeyStrFromCache(),
+              you: true,
+            });
+          }
           await MessageQueue.use().sendSyncMessage({
             namespace: SnodeNamespaces.Default,
-            message: chatMessageMe,
+            message: chatMessageSync,
           });
           return;
         }
 
-        const communityInvitation = message.getCommunityInvitation();
-
-        if (communityInvitation && communityInvitation.url) {
-          const communityInviteMessage = new CommunityInvitationMessage({
-            identifier: id,
-            createAtNetworkTimestamp: networkTimestamp,
-            name: communityInvitation.name,
-            url: communityInvitation.url,
-            expirationType: chatMessageParams.expirationType,
-            expireTimer: chatMessageParams.expireTimer,
-            userProfile: chatMessageParams.userProfile,
-            outgoingProMessageDetails: chatMessageParams.outgoingProMessageDetails,
-          });
-          // we need the return await so that errors are caught in the catch {}
-          await MessageQueue.use().sendToPubKey(
-            destinationPubkey,
-            communityInviteMessage,
-            SnodeNamespaces.Default
-          );
-          return;
-        }
         const chatMessagePrivate = new VisibleMessage(chatMessageParams);
         await MessageQueue.use().sendToPubKey(
           destinationPubkey,
           chatMessagePrivate,
           SnodeNamespaces.Default
         );
+        if (isReaction) {
+          await Reactions.handleMessageReaction({
+            reaction,
+            sender: UserUtils.getOurPubKeyStrFromCache(),
+            you: true,
+          });
+          window.log.debug(`syncing reaction manually for private chat ${ed25519Str(this.id)}`);
+          // the reaction logic needs explicit syncing for private chats
+          await MessageQueue.use().sendSyncMessage({
+            namespace: SnodeNamespaces.Default,
+            message: chatMessageSync,
+          });
+        }
         return;
       }
 
       if (this.isClosedGroupV2()) {
         // we need the return await so that errors are caught in the catch {}
         await this.sendMessageToGroupV2(chatMessageParams);
+        if (isReaction) {
+          await Reactions.handleMessageReaction({
+            reaction,
+            sender: UserUtils.getOurPubKeyStrFromCache(),
+            you: true,
+          });
+        }
         return;
       }
 
@@ -2491,7 +2409,9 @@ export class ConversationModel extends Model<ConversationAttributes> {
 
       throw new TypeError(`Invalid conversation type: '${this.get('type')}'`);
     } catch (e: unknown) {
-      if (e instanceof Error) {
+      if (isReaction) {
+        window.log.error(`Reaction job failed id:${reaction.id} error:`, e);
+      } else if (e instanceof Error) {
         await message.saveErrors(e);
       }
     }
@@ -2562,9 +2482,9 @@ export class ConversationModel extends Model<ConversationAttributes> {
     if (!encryptedData[0]) {
       throw new Error('MultiEncryptWrapperActions.encryptForCommunityInbox failed');
     }
-    if (!messageParams.identifier) {
+    if (!messageParams.dbMessageIdentifier) {
       throw new Error(
-        'MultiEncryptWrapperActions.encryptForCommunityInbox messageParams needs an identifier'
+        'MultiEncryptWrapperActions.encryptForCommunityInbox messageParams needs a dbMessageIdentifier'
       );
     }
 
@@ -2585,7 +2505,13 @@ export class ConversationModel extends Model<ConversationAttributes> {
     if (!this.id || !this.getActiveAt() || this.isHidden()) {
       return;
     }
-    const messages = await Data.getLastMessagesByConversation(this.id, 1, true);
+    const messages = await Data.getLastMessagesByConversation({
+      conversationId: this.id,
+      limit: 1,
+      skipTimerInit: true,
+      // we want to render the text from the last non-marked as deleted message
+      skipMarkedAsDeleted: true,
+    });
     const existingLastMessageAttribute = this.get('lastMessage');
     const existingLastMessageStatus = this.get('lastMessageStatus');
     if (!messages || !messages.length) {
@@ -2863,6 +2789,7 @@ export class ConversationModel extends Model<ConversationAttributes> {
       createAtNetworkTimestamp: NetworkTime.now(),
       isTyping,
       typingTimestamp: NetworkTime.now(),
+      dbMessageIdentifier: uuidV4(),
     };
     const typingMessage = new TypingMessage(typingParams);
 
@@ -2931,77 +2858,67 @@ export class ConversationModel extends Model<ConversationAttributes> {
   }
 
   private async getQuoteAttachment(attachments: any, preview: any) {
-    if (attachments?.length) {
-      return Promise.all(
-        attachments
-          .filter(
-            (attachment: any) =>
-              attachment && attachment.contentType && !attachment.pending && !attachment.error
-          )
-          .slice(0, 1)
-          .map(async (attachment: any) => {
-            const { fileName, thumbnail, contentType } = attachment;
+    try {
+      if (attachments?.length) {
+        // Note: the await is needed for the catch to work
+        return await Promise.all(
+          attachments
+            .filter(
+              (attachment: any) =>
+                attachment && attachment.contentType && !attachment.pending && !attachment.error
+            )
+            .slice(0, 1)
+            .map(async (attachment: any) => {
+              const { fileName, thumbnail, contentType } = attachment;
 
-            return {
-              contentType,
-              // Our proto library complains about this field being undefined, so we
-              //   force it to null
-              fileName: fileName || null,
-              thumbnail: attachment?.thumbnail?.path // loadAttachmentData throws if the thumbnail.path is not set
-                ? {
-                    ...(await loadAttachmentData(thumbnail)),
-                    objectUrl: getAbsoluteAttachmentPath(thumbnail.path),
-                  }
-                : null,
-            };
-          })
-      );
-    }
+              return {
+                contentType,
+                // Our proto library complains about this field being undefined, so we
+                //   force it to null
+                fileName: fileName || null,
+                thumbnail: attachment?.thumbnail?.path // loadAttachmentData throws if the thumbnail.path is not set
+                  ? {
+                      ...(await loadAttachmentData(thumbnail)),
+                      objectUrl: getAbsoluteAttachmentPath(thumbnail.path),
+                    }
+                  : null,
+              };
+            })
+        );
+      }
 
-    if (preview?.length) {
-      return Promise.all(
-        preview
-          .filter((attachment: any) => attachment?.image?.path) // loadAttachmentData throws if the image.path is not set
-          .slice(0, 1)
-          .map(async (attachment: any) => {
-            const { image } = attachment;
-            const { contentType } = image;
+      if (preview?.length) {
+        // Note: the await is needed for the catch to work
+        return await Promise.all(
+          preview
+            .filter((attachment: any) => attachment?.image?.path) // loadAttachmentData throws if the image.path is not set
+            .slice(0, 1)
+            .map(async (attachment: any) => {
+              const { image } = attachment;
+              const { contentType } = image;
 
-            return {
-              contentType,
-              // Our proto library complains about this field being undefined, so we
-              //   force it to null
-              fileName: null,
-              thumbnail: image
-                ? {
-                    ...(await loadAttachmentData(image)),
-                    objectUrl: getAbsoluteAttachmentPath(image.path),
-                  }
-                : null,
-            };
-          })
-      );
+              return {
+                contentType,
+                // Our proto library complains about this field being undefined, so we
+                //   force it to null
+                fileName: null,
+                thumbnail: image
+                  ? {
+                      ...(await loadAttachmentData(image)),
+                      objectUrl: getAbsoluteAttachmentPath(image.path),
+                    }
+                  : null,
+              };
+            })
+        );
+      }
+    } catch (e) {
+      window.log.warn('getQuoteAttachment failed with', e.message);
     }
 
     return [];
   }
 
-  private matchesDisappearingMode(mode: DisappearingMessageConversationModeType) {
-    const ours = this.getExpirationMode();
-    // Note: couldn't this be ours === mode with a twist maybe?
-    const success =
-      mode === 'deleteAfterRead'
-        ? ours === 'deleteAfterRead'
-        : mode === 'deleteAfterSend'
-          ? ours === 'deleteAfterSend'
-          : mode === 'off'
-            ? ours === 'off'
-            : false;
-
-    return success;
-  }
-
-  // #region Start of getters
   public getExpirationMode() {
     return this.get('expirationMode');
   }
@@ -3013,8 +2930,6 @@ export class ConversationModel extends Model<ConversationAttributes> {
   public getIsExpired03Group() {
     return PubKey.is03Pubkey(this.id) && !!this.get('isExpired03Group');
   }
-
-  // #endregion
 }
 
 export const Convo = { commitConversationAndRefreshWrapper };
@@ -3097,14 +3012,15 @@ export function hasValidOutgoingRequestValues({
   isPrivate: boolean;
   activeAt: number;
 }): boolean {
-  const isActive = activeAt && isFinite(activeAt) && activeAt > 0;
+  const isActive = Boolean(activeAt && isFinite(activeAt) && activeAt > 0);
+
+  const shared = !isMe && isPrivate && !isBlocked && !didApproveMe && isActive;
 
   // Started a new message, but haven't sent a message yet
-  const emptyConvo = !isMe && !isApproved && isPrivate && !isBlocked && !didApproveMe && !!isActive;
+  const emptyConvo = shared && !isApproved;
 
   // Started a new message, and sent a message
-  const sentOutgoingRequest =
-    !isMe && isApproved && isPrivate && !isBlocked && !didApproveMe && !!isActive;
+  const sentOutgoingRequest = shared && isApproved;
 
   return emptyConvo || sentOutgoingRequest;
 }

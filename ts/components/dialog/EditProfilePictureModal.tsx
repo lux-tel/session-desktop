@@ -29,7 +29,6 @@ import {
   ModalBasicHeader,
   SessionWrapperModal,
 } from '../SessionWrapperModal';
-import { getIsProAvailableMemo } from '../../hooks/useIsProAvailable';
 import { SpacerLG, SpacerSM } from '../basic/Text';
 import { AvatarSize } from '../avatar/Avatar';
 import { ProIconButton } from '../buttons/ProButton';
@@ -44,7 +43,8 @@ import {
   useUpdateConversationDetailsModal,
 } from '../../state/selectors/modal';
 import { CTAVariant } from './cta/types';
-import { useCurrentUserHasPro } from '../../hooks/useHasPro';
+import { useCurrentUserHasPro, useCurrentUserHasProAccess } from '../../hooks/useHasPro';
+import { getIsProAvailableMemo } from '../../hooks/useIsProAvailable';
 
 const StyledAvatarContainer = styled.div`
   cursor: pointer;
@@ -138,7 +138,10 @@ export const EditProfilePictureModal = ({ conversationId }: EditProfilePictureMo
 
   const isMe = useIsMe(conversationId);
   const isCommunity = useIsPublic(conversationId);
-  const weHavePro = useCurrentUserHasPro() && isMe;
+  // ACCESS gates the capability: uploading an animated avatar needs a usable proof, whatever the plan
+  // says. DISPLAY decides only what we tell the user about it — see both uses below.
+  const weHavePro = useCurrentUserHasProAccess() && isMe;
+  const planReadsActive = useCurrentUserHasPro() && isMe;
   const isProAvailable = getIsProAvailableMemo();
 
   const avatarPath = useAvatarPath(conversationId) || '';
@@ -148,6 +151,7 @@ export const EditProfilePictureModal = ({ conversationId }: EditProfilePictureMo
   const ourAvatarUploadFailed = useOurAvatarUploadFailed();
   const sogsAvatarIsUploading = useAvatarOfRoomIsUploading(conversationId);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isRemoving, setIsRemoving] = useState(false);
 
   const [newAvatarObjectUrl, setNewAvatarObjectUrl] = useState<string | null>(avatarPath);
   const [isNewAvatarAnimated, setIsNewAvatarAnimated] = useState<boolean>(false);
@@ -177,7 +181,9 @@ export const EditProfilePictureModal = ({ conversationId }: EditProfilePictureMo
     context: 'edit-profile-pic',
     args: {
       cta: {
-        variant: weHavePro
+        // DISPLAY: this badge explains the feature rather than granting it, so it describes the plan.
+        // A user mid-overhang (plan lapsed, proof still valid) is correctly offered the upgrade.
+        variant: planReadsActive
           ? CTAVariant.PRO_ANIMATED_DISPLAY_PICTURE_ACTIVATED
           : CTAVariant.PRO_ANIMATED_DISPLAY_PICTURE,
         afterActionButtonCallback,
@@ -229,14 +235,23 @@ export const EditProfilePictureModal = ({ conversationId }: EditProfilePictureMo
      * All of those are taken care of as part of the `isProUser` check in the conversation model
      */
     if (isProAvailable && !weHavePro && isNewAvatarAnimated && !isCommunity) {
-      dispatch(
-        updateSessionCTA({
-          variant: CTAVariant.PRO_ANIMATED_DISPLAY_PICTURE,
-          afterActionButtonCallback,
-          actionButtonNextModalAfterCloseCallback,
-        })
+      // The refusal is ACCESS and unconditional. Whether we explain it by offering Pro is DISPLAY.
+      //
+      // With an active plan and no usable proof, the refusal is silent: every string available here
+      // offers a purchase, and there is none for a plan that is already active. Reaching for the upsell
+      // anyway would sell a subscription the user is already paying for.
+      if (!planReadsActive) {
+        dispatch(
+          updateSessionCTA({
+            variant: CTAVariant.PRO_ANIMATED_DISPLAY_PICTURE,
+            afterActionButtonCallback,
+            actionButtonNextModalAfterCloseCallback,
+          })
+        );
+      }
+      window.log.debug(
+        `Attempted to upload an animated profile picture without pro! upsell shown: ${!planReadsActive}`
       );
-      window.log.debug('Attempted to upload an animated profile picture without pro!');
       return;
     }
 
@@ -252,8 +267,13 @@ export const EditProfilePictureModal = ({ conversationId }: EditProfilePictureMo
     if (isCommunity) {
       throw new Error('community do not support removing avatars, only changing them');
     }
-    await triggerRemovalProfileAvatar(conversationId);
-    resetState();
+    setIsRemoving(true);
+    try {
+      await triggerRemovalProfileAvatar(conversationId);
+      resetState();
+    } catch (e) {
+      setIsRemoving(false);
+    }
   };
 
   const handleClear = async () => {
@@ -329,7 +349,7 @@ export const EditProfilePictureModal = ({ conversationId }: EditProfilePictureMo
       <div role="button" data-testid={'image-upload-click'}>
         <SpacerLG />
         <StyledAvatarContainer>
-          {newAvatarObjectUrl || avatarPath ? (
+          {newAvatarObjectUrl || avatarPath || isRemoving ? (
             <ProfileAvatar
               newAvatarObjectUrl={newAvatarObjectUrl}
               avatarPath={avatarPath}

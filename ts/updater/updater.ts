@@ -14,9 +14,16 @@ import { showCannotUpdateDialog, showDownloadUpdateDialog, showUpdateDialog } fr
 import { getLatestRelease } from '../node/latest_desktop_release';
 import { Errors } from '../types/Errors';
 import type { LoggerType } from '../util/logger/Logging';
+import { isDebianBased, isRunningViaAppImage } from '../OS';
 
 let isUpdating = false;
 let downloadIgnored = false;
+/**
+ * The version the user dismissed when we last showed the download dialog.
+ * Used so a check triggered by a freshly-fetched release only re-prompts when
+ * the release is strictly newer than the one they already said no to.
+ */
+let ignoredVersion: string | undefined;
 let interval: NodeJS.Timeout | undefined;
 let stopped = false;
 
@@ -71,11 +78,17 @@ export function stop() {
 export async function checkForUpdates(
   getMainWindow: () => BrowserWindow | null,
   logger: LoggerType,
-  force?: boolean
+  force?: boolean,
+  triggeredByNewRelease?: boolean
 ) {
-  if (stopped || isUpdating || (downloadIgnored && !force)) {
+  // `force` (from the debug menu) always re-prompts. A check triggered because we
+  // just fetched a new release from the file server should only re-prompt when that
+  // release is strictly newer than the one the user previously dismissed.
+  const bypassDownloadIgnored = force || (triggeredByNewRelease && isNewReleaseNewerThanIgnored());
+
+  if (stopped || isUpdating || (downloadIgnored && !bypassDownloadIgnored)) {
     logger.info(
-      `[updater] checkForUpdates is returning early stopped ${stopped} isUpdating ${isUpdating} downloadIgnored ${downloadIgnored}`
+      `[updater] checkForUpdates is returning early stopped ${stopped} isUpdating ${isUpdating} downloadIgnored ${downloadIgnored} bypassDownloadIgnored ${bypassDownloadIgnored}`
     );
     return false;
   }
@@ -148,6 +161,7 @@ export async function checkForUpdates(
 
       if (!shouldDownload) {
         downloadIgnored = true;
+        ignoredVersion = result.updateInfo.version;
         logger.info('[updater] download cancelled by user');
         return true;
       }
@@ -184,6 +198,18 @@ export async function checkForUpdates(
   }
 }
 
+/**
+ * Whether the release currently advertised by the file server is strictly newer than
+ * the version the user dismissed. Returns true when nothing has been dismissed yet.
+ */
+function isNewReleaseNewerThanIgnored(): boolean {
+  if (!ignoredVersion) {
+    return true;
+  }
+  const [updateVersionFromFs] = getLatestRelease();
+  return Boolean(updateVersionFromFs && isVersionGreaterThan(updateVersionFromFs, ignoredVersion));
+}
+
 function isUpdateAvailable(updateInfo: UpdateInfo): boolean {
   const updateVersion = parseVersion(updateInfo.version);
   if (!updateVersion) {
@@ -205,6 +231,14 @@ function isUpdateAvailable(updateInfo: UpdateInfo): boolean {
 }
 
 /**
+ * Not perfect, but a deb install does not contain the app-update.yml file.
+ * We use the absence of the file to determine if we are in a deb install.
+ */
+export async function isLinuxDebInstall() {
+  return app.isPackaged && isDebianBased() && !isRunningViaAppImage();
+}
+
+/**
  * Check if we have the required files to auto update.
  * These files won't exist inside certain formats such as a linux deb file or when unpackaged e.g. running the dev app
  * @note exported for testing purposes only
@@ -222,12 +256,11 @@ export async function canAutoUpdate(): Promise<boolean> {
   const basePath = isPackaged && process.resourcesPath ? process.resourcesPath : app.getAppPath();
   const appUpdateConfigPath = path.join(basePath, updateFile);
 
-  return new Promise(resolve => {
-    try {
-      const exists = fs.existsSync(appUpdateConfigPath);
-      resolve(exists);
-    } catch (e) {
-      resolve(false);
-    }
-  });
+  try {
+    const exists = fs.existsSync(appUpdateConfigPath);
+
+    return exists;
+  } catch (e) {
+    return false;
+  }
 }

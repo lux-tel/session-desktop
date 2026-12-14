@@ -26,7 +26,7 @@ export const CallWindow = styled.div`
   display: flex;
   flex-direction: column;
   background-color: var(--modal-background-content-color);
-  border: 1px solid var(--border-color);
+  border: var(--default-borders);
 `;
 
 const IncomingCallAvatarContainer = styled.div`
@@ -60,7 +60,6 @@ export const IncomingCallDialog = () => {
     };
   }, [incomingCallFromPubkey]);
 
-  // #region input handlers
   const handleAcceptIncomingCall = async () => {
     if (incomingCallFromPubkey) {
       await CallManager.USER_acceptIncomingCallRequest(incomingCallFromPubkey);
@@ -77,7 +76,6 @@ export const IncomingCallDialog = () => {
   if (!hasIncomingCall || !incomingCallFromPubkey) {
     return null;
   }
-  // #endregion
 
   if (hasIncomingCall) {
     return (

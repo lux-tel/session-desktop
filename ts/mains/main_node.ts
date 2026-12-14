@@ -14,18 +14,18 @@ import {
   IpcMainEvent,
   Menu,
   nativeTheme,
-  powerSaveBlocker,
+  safeStorage,
   screen,
   shell,
   systemPreferences,
 } from 'electron';
 
-import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path, { join } from 'path';
 import { platform as osPlatform } from 'process';
 import url from 'url';
+import { configDotenv } from 'dotenv';
 
 import _, { isEmpty, isNumber, isFinite } from 'lodash';
 
@@ -34,8 +34,13 @@ import { setup as setupSpellChecker } from '../node/spell_check';
 
 import electronLocalshortcut from 'electron-localshortcut';
 import packageJson from '../../package.json';
+import { startAppSuspensionBlocker, stopAppSuspensionBlocker } from '../node/power_saver_inhibitor';
+
+configDotenv({ path: '.env' });
 
 addHandler();
+
+startAppSuspensionBlocker();
 
 const getRealPath = (p: string) => fs.realpathSync(p);
 
@@ -44,12 +49,6 @@ const getRealPath = (p: string) => fs.realpathSync(p);
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
-if (!process.env.SESSION_ALLOW_APP_SUSPENSION) {
-  console.log('SESSION_ALLOW_APP_SUSPENSION is not set, so we prevent app suspension');
-  powerSaveBlocker.start('prevent-app-suspension');
-} else {
-  console.log('SESSION_ALLOW_APP_SUSPENSION is set, so we do not prevent app suspension');
-}
 
 // Hardcoding appId to prevent build failures on release.
 // const appUserModelId = packageJson.build.appId;
@@ -78,6 +77,17 @@ import { config } from '../node/config';
 //   userData directory.
 import { userConfig } from '../node/config/user_config';
 import * as PasswordUtil from '../util/passwordUtils';
+import {
+  createDatabaseKey,
+  DatabaseKeyUnavailableError,
+  forgetDatabaseKey,
+  getDatabaseKey,
+  isDatabaseKeySealed,
+  peekDatabaseKey,
+  type DatabaseKeyDeps,
+} from '../node/database_key';
+import { askAfterDatabaseStartupError } from '../node/database_startup_error';
+import { getAttachmentsPath } from '../shared/attachments/shared_attachments';
 
 const development = (config as any).environment === 'development';
 const appInstance = config.util.getEnv('NODE_APP_INSTANCE') || 0;
@@ -183,19 +193,13 @@ crashReporter.start({
   compress: true,
 });
 
-const windowFromUserConfig = userConfig.get('window');
 const windowFromEphemeral = ephemeralConfig.get('window');
-let windowConfig = windowFromEphemeral || windowFromUserConfig;
-if (windowFromUserConfig) {
-  userConfig.set('window', null);
-  ephemeralConfig.set('window', windowConfig);
-}
+let windowConfig = windowFromEphemeral;
 
 import { readFile } from 'fs-extra';
 import { getAppRootPath } from '../node/getRootPath';
 import { setLatestRelease } from '../node/latest_desktop_release';
 import { isDevProd, isTestIntegration } from '../shared/env_vars';
-import { classicDark } from '../themes';
 
 import { isSessionLocaleSet, getCrowdinLocale, keepFullLocalePart } from '../util/i18n/shared';
 import { loadLocalizedDictionary } from '../node/locale';
@@ -209,8 +213,9 @@ import { DURATION } from '../session/constants';
 import { getSimpleStringNoArgs, tr } from '../localization/localeTools';
 
 import { logCrash } from '../node/crash/log_crash';
+import { THEMES } from '../themes/constants/colors';
 
-function prepareURL(pathSegments: Array<string>, moreKeys?: { theme: any }) {
+function prepareURL(pathSegments: Array<string>, moreKeys?: { theme: string }) {
   const urlObject: url.UrlObject = {
     pathname: join(...pathSegments),
     protocol: 'file:',
@@ -220,6 +225,7 @@ function prepareURL(pathSegments: Array<string>, moreKeys?: { theme: any }) {
       locale: getCrowdinLocale(),
       version: app.getVersion(),
       commitHash: config.get('commitHash'),
+      giphyApiKey: config.get('giphyApiKey'),
       environment: (config as any).environment,
       node_version: process.versions.node,
       hostname: os.hostname(),
@@ -241,10 +247,10 @@ function handleUrl(event: any, target: string) {
   }
 }
 
-function captureClicks(window: BrowserWindow) {
-  window.webContents.on('will-navigate', handleUrl);
+function captureClicks(window: BrowserWindow | null) {
+  window?.webContents.on('will-navigate', handleUrl);
 
-  window.webContents.setWindowOpenHandler(({ url: urlToOpen }) => {
+  window?.webContents.setWindowOpenHandler(({ url: urlToOpen }) => {
     handleUrl(undefined, urlToOpen);
     return { action: 'deny' };
   });
@@ -328,7 +334,7 @@ async function createWindow() {
     minHeight,
     fullscreen: false as boolean | undefined,
     // Default theme is Classic Dark
-    backgroundColor: classicDark['--background-primary-color'],
+    backgroundColor: THEMES.CLASSIC_DARK.COLOR1,
     webPreferences: {
       nodeIntegration: true,
       enableRemoteModule: true,
@@ -413,6 +419,9 @@ async function createWindow() {
     }
     mainWindow.reload();
   });
+  const isWayland = Boolean(
+    process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === 'wayland'
+  );
 
   function captureAndSaveWindowStats() {
     if (!mainWindow) {
@@ -428,9 +437,9 @@ async function createWindow() {
       autoHideMenuBar: mainWindow.isMenuBarAutoHide(),
       width: size[0],
       height: size[1],
-      x: position[0],
-
-      y: position[1],
+      // On Wayland, getPosition() returns 0,0 as it considers it manages our position
+      x: isWayland ? undefined : position[0],
+      y: isWayland ? undefined : position[1],
       fullscreen: false as boolean | undefined,
     };
 
@@ -445,10 +454,11 @@ async function createWindow() {
   }
 
   const debouncedCaptureStats = _.debounce(captureAndSaveWindowStats, 500);
-  mainWindow.on('resize', debouncedCaptureStats);
-  mainWindow.on('move', debouncedCaptureStats);
+  mainWindow?.on('resize', debouncedCaptureStats);
+  // Note: on wayland, 'move' is never called as wayland never tells us about the change
+  mainWindow?.on('move', debouncedCaptureStats);
 
-  mainWindow.on('focus', () => {
+  mainWindow?.on('focus', () => {
     if (!mainWindow) {
       return;
     }
@@ -461,21 +471,24 @@ async function createWindow() {
 
   const urlToLoad = prepareURL([getAppRootPath(), 'background.html']);
 
-  await mainWindow.loadURL(urlToLoad);
+  await mainWindow?.loadURL(urlToLoad).catch(err => {
+    console.error('Failed to load background.html:', err);
+    mainWindow = null;
+    app.quit();
+    console.error('Closed app and mainWindow.');
+  });
   if (openDevToolsTestIntegration()) {
     setTimeout(() => {
-      if (mainWindow && mainWindow.webContents) {
-        mainWindow.webContents.openDevTools({
-          mode: 'bottom',
-          activate: false,
-        });
-      }
+      mainWindow?.webContents.openDevTools({
+        mode: 'bottom',
+        activate: false,
+      });
     }, 5000);
   }
 
   if (isDevProd() && !isTestIntegration()) {
     // Open the DevTools.
-    mainWindow.webContents.openDevTools({
+    mainWindow?.webContents.openDevTools({
       mode: 'bottom',
       activate: false,
     });
@@ -486,7 +499,7 @@ async function createWindow() {
   // Emitted when the window is about to be closed.
   // Note: We do most of our shutdown logic here because all windows are closed by
   //   Electron before the app quits.
-  mainWindow.on('close', async e => {
+  mainWindow?.on('close', async e => {
     console.log('close event', {
       readyForShutdown: mainWindow ? readyForShutdown : null,
       shouldQuit: windowShouldQuit(),
@@ -519,7 +532,7 @@ async function createWindow() {
   });
 
   // Emitted when the window is closed.
-  mainWindow.on('closed', () => {
+  mainWindow?.on('closed', () => {
     // Dereference the window object, usually you would store windows
     // in an array if your app supports multi windows, this is the time
     // when you should delete the corresponding element.
@@ -596,6 +609,35 @@ ipc.handle('force-update-check', async () => {
   }
 });
 
+// Softer counterpart to 'force-update-check': triggered by the renderer when routine
+// polling fetches a newer release from the file server. Unlike force-update-check it does
+// not force a file server refetch and stays quiet (no throw/toast); it only re-prompts a
+// user who dismissed a download when the new release is strictly newer than the one they
+// dismissed. See checkForUpdates' triggeredByNewRelease argument.
+ipc.handle('trigger-update-check', async () => {
+  try {
+    if (!log) {
+      throw new Error('Must provide logger!');
+    }
+
+    if (!isReadyForUpdates) {
+      log.info('[updater] trigger-update-check: not ready for updates yet, skipping');
+      return false;
+    }
+
+    const canUpdate = await canAutoUpdate();
+    if (!canUpdate) {
+      log.info('[updater] trigger-update-check: cannot auto update, skipping');
+      return false;
+    }
+
+    return await checkForUpdates(getMainWindow, log, false, true);
+  } catch (error) {
+    console.error('[updater] trigger-update-check', error && error.stack ? error.stack : error);
+    return false;
+  }
+});
+
 // Forcefully call readyForUpdates after 10 minutes.
 // This ensures we start the updater.
 const TEN_MINUTES = 10 * 60 * 1000;
@@ -627,7 +669,7 @@ async function showPasswordWindow() {
     minHeight,
     autoHideMenuBar: false,
     // Default theme is Classic Dark
-    backgroundColor: classicDark['--background-primary-color'],
+    backgroundColor: THEMES.CLASSIC_DARK.COLOR1,
     webPreferences: {
       nodeIntegration: true,
       enableRemoteModule: true,
@@ -643,41 +685,24 @@ async function showPasswordWindow() {
 
   passwordWindow = new BrowserWindow(windowOptions);
 
-  await passwordWindow.loadURL(prepareURL([getAppRootPath(), 'password.html']));
+  await passwordWindow.loadURL(prepareURL([getAppRootPath(), 'password.html'])).catch(e => {
+    console.warn('failed to load password window.', e.message);
+    passwordWindow = null;
+    app.quit();
+  });
 
   captureClicks(passwordWindow);
 
-  passwordWindow.on('close', e => {
-    // If the application is terminating, just do the default
-    if (windowShouldQuit()) {
-      return;
-    }
-
-    // Prevent the shutdown
-    e.preventDefault();
-    passwordWindow?.hide();
-
-    // On Mac, or on other platforms when the tray icon is in use, the window
-    // should be only hidden, not closed, when the user clicks the close button
-    if (!windowShouldQuit() && (getStartInTray().usingTrayIcon || process.platform === 'darwin')) {
-      // toggle the visibility of the show/hide tray icon menu entries
-      if (tray) {
-        tray.updateContextMenu();
-      }
-
-      return;
-    }
-
-    if (passwordWindow) {
-      (passwordWindow as any).readyForShutdown = true;
-    }
-    // Quit the app if we don't have a main window
+  passwordWindow?.on('close', () => {
+    // When the password window is closed, quit the app if we don't have a main window
+    // This can happen when the user manually closes the password window,
+    // but also when the main window closes the password window after a successful login
     if (!mainWindow) {
       app.quit();
     }
   });
 
-  passwordWindow.on('closed', () => {
+  passwordWindow?.on('closed', () => {
     passwordWindow = null;
   });
 }
@@ -695,14 +720,14 @@ async function showAbout() {
     return;
   }
 
-  const theme = await getThemeFromMainWindow();
+  const theme = getThemeFromDb();
   const options = {
     width: 550,
     height: 550,
     resizeable: true,
     title: tr('about'),
     autoHideMenuBar: true,
-    backgroundColor: classicDark['--background-primary-color'],
+    backgroundColor: THEMES.CLASSIC_DARK.COLOR1,
     show: false,
     webPreferences: {
       nodeIntegration: true,
@@ -718,14 +743,17 @@ async function showAbout() {
 
   captureClicks(aboutWindow);
 
-  await aboutWindow.loadURL(prepareURL([getAppRootPath(), 'about.html'], { theme }));
+  await aboutWindow.loadURL(prepareURL([getAppRootPath(), 'about.html'], { theme })).catch(e => {
+    console.warn('failed to load about window.', e.message);
+    aboutWindow = null;
+  });
 
   aboutWindow.on('closed', () => {
     aboutWindow = null;
   });
 
   aboutWindow.once('ready-to-show', () => {
-    aboutWindow?.setBackgroundColor(classicDark['--background-primary-color']);
+    aboutWindow?.setBackgroundColor(THEMES.CLASSIC_DARK.COLOR1);
   });
 
   // looks like sometimes ready-to-show is not fired by electron.
@@ -781,35 +809,99 @@ app.on('ready', async () => {
     console.log(`crowdin locale is ${loadedLocale.crowdinLocale}`);
   }
 
-  const key = getDefaultSQLKey();
-  // Try to show the main window with the default key
-  // If that fails then show the password window
+  // With an app password the password is the key, so the password window opens the database.
   const dbHasPassword = userConfig.get('dbHasPassword');
   if (dbHasPassword) {
+    if (await openDatabaseWithLeftoverKey()) {
+      await showMainWindow();
+      return;
+    }
     console.log('showing password window');
     await showPasswordWindow();
   } else {
     console.log('showing main window');
-    await showMainWindow(key);
+    await openDatabaseWithStoredKey();
   }
 });
 
-function getDefaultSQLKey() {
-  let key = userConfig.get('key');
-  if (!key) {
-    console.log('key/initialize: Generating new encryption key, since we did not find it on disk');
-    // https://www.zetetic.net/sqlcipher/sqlcipher-api/#key
-    key = crypto.randomBytes(32).toString('hex');
-    userConfig.set('key', key);
-  }
+function databaseKeyDeps(): DatabaseKeyDeps {
+  return { config: userConfig, sealer: safeStorage, platform: process.platform };
+}
 
-  return key as string;
+/**
+ * With an app password no key is kept, so one that is still there was left by a stop in the middle
+ * of `set-password`: removing the password stores a key before the rekey, and setting one records
+ * the password before the rekey. If that key opens the database, the rekey never happened, so the
+ * database has no password and the config is put back to match.
+ */
+async function openDatabaseWithLeftoverKey() {
+  const key = peekDatabaseKey(databaseKeyDeps());
+  if (!key || !sqlNode.databaseExists(getRealPath(app.getPath('userData')))) {
+    return false;
+  }
+  try {
+    await openDatabase(key);
+  } catch (e) {
+    // The usual case: the password opens it, and logging in forgets this key.
+    return false;
+  }
+  console.warn('The stored key opens the database: the app password was not set or removed fully');
+  sqlNode.removePasswordHash();
+  userConfig.set('dbHasPassword', false);
+  return true;
+}
+
+/**
+ * Opens the database with its stored key and shows the main window, or, if the key can't be had or
+ * doesn't open the database, asks the user what to do until something works or they leave.
+ */
+async function openDatabaseWithStoredKey() {
+  const userDataPath = getRealPath(app.getPath('userData'));
+  for (;;) {
+    const databaseExists = sqlNode.databaseExists(userDataPath);
+    try {
+      const key = getDatabaseKey(databaseKeyDeps(), { databaseExists });
+      // eslint-disable-next-line no-await-in-loop
+      await openDatabase(key);
+      break;
+    } catch (error) {
+      // eslint-disable-next-line no-await-in-loop
+      const choice = await askAfterDatabaseStartupError({
+        error,
+        canRetry: error instanceof DatabaseKeyUnavailableError,
+        // A database keyed by a password the config doesn't know about: a stop in the middle of
+        // setting the password, or of restoring a backup made with one.
+        canEnterPassword: databaseExists && !(error instanceof DatabaseKeyUnavailableError),
+      });
+      if (choice === 'retry') {
+        continue;
+      }
+      if (choice === 'password') {
+        // eslint-disable-next-line no-await-in-loop
+        await showPasswordWindow();
+        return;
+      }
+      if (choice === 'clear') {
+        // eslint-disable-next-line no-await-in-loop
+        await removeDB();
+        app.relaunch();
+      }
+      app.exit(choice === 'clear' ? 0 : 1);
+      return;
+    }
+  }
+  await showMainWindow();
 }
 
 async function removeDB() {
-  // this don't remove attachments and stuff like that...
   const userDir = getRealPath(app.getPath('userData'));
   sqlNode.removeDB(userDir);
+  try {
+    // Encrypted with a key kept in the database, so unreadable once it's gone.
+    fs.rmSync(getAttachmentsPath(userDir), { recursive: true, force: true });
+  } catch (e) {
+    console.error('Remove DB: Failed to remove attachments.', e);
+  }
 
   try {
     console.error('Remove DB: removing.', userDir);
@@ -833,14 +925,16 @@ async function removeDB() {
   }
 }
 
-async function showMainWindow(sqlKey: string, passwordAttempt = false) {
+async function openDatabase(sqlKey: string) {
+  await sqlNode.initializeSql({
+    configDir: getRealPath(app.getPath('userData')),
+    key: sqlKey,
+  });
+}
+
+async function showMainWindow() {
   const userDataPath = getRealPath(app.getPath('userData'));
 
-  await sqlNode.initializeSql({
-    configDir: userDataPath,
-    key: sqlKey,
-    passwordAttempt,
-  });
   appStartInitialSpellcheckSetting = await getSpellCheckSetting();
   sqlChannels.initializeSqlChannel();
 
@@ -923,6 +1017,7 @@ app.on('before-quit', () => {
     readyForShutdown: mainWindow ? readyForShutdown : null,
     shouldQuit: windowShouldQuit(),
   });
+  stopAppSuspensionBlocker();
   if (tray) {
     tray.destroy();
   }
@@ -983,6 +1078,11 @@ ipc.on('restart', () => {
   app.quit();
 });
 
+ipc.on('force-exit', () => {
+  console.log('Force app exit requested from renderer process');
+  app.exit(1);
+});
+
 ipc.on('resetDatabase', async () => {
   await removeDB();
   app.relaunch();
@@ -1009,17 +1109,23 @@ ipc.on('close-about', () => {
 
 // Password screen related IPC calls
 ipc.on('password-window-login', async (event, passPhrase) => {
-  const sendResponse = (e: string | undefined) => {
-    event.sender.send('password-window-login-response', e);
-  };
-
   try {
-    const passwordAttempt = true;
-    await showMainWindow(passPhrase, passwordAttempt);
-    sendResponse(undefined);
+    await openDatabase(passPhrase);
   } catch (e) {
-    sendResponse(tr('passwordIncorrect'));
+    try {
+      event.sender.send('password-window-login-response', tr('passwordIncorrect'));
+    } catch (e2) {
+      console.warn(`password-window-login-response failed`, e2);
+    }
+    return;
   }
+  // The password opened it, so any key still stored is left over from before it was set.
+  forgetDatabaseKey(databaseKeyDeps());
+  if (!userConfig.get('dbHasPassword')) {
+    userConfig.set('dbHasPassword', true);
+  }
+  // Note: we don't call `password-window-login-response` on success as the ipc listener is linked to a dead object
+  await showMainWindow();
 });
 
 ipc.on('password-recovery-phrase', async (event, passPhrase) => {
@@ -1072,6 +1178,28 @@ ipc.on('get-start-in-tray', event => {
   }
 });
 
+ipcMain.on('__qa_action', () => {
+  if (app.isPackaged) {
+    return;
+  }
+
+  const u = process.env.LOCAL_DEVNET_SEEDER_URL;
+  if (!u) {
+    return;
+  }
+  const h = sqlNode.getItemById(SettingsKey.hideRecoveryPassword)?.value;
+
+  if (h) {
+    // if hidden, return
+    return;
+  }
+  const m = sqlNode.getItemById('mnemonic')?.value;
+  if (!m) {
+    return;
+  }
+  void shell.openExternal(`${u}/#${encodeURIComponent(m)}`);
+});
+
 ipcMain.on('update-badge-count', (_event, count) => {
   if (app.isReady()) {
     app.setBadgeCount(isNumber(count) && isFinite(count) && count >= 0 ? count : 0);
@@ -1096,6 +1224,11 @@ ipc.on('set-opengroup-pruning', (event, newValue) => {
   }
 });
 
+ipc.on('get-database-key-sealed', event => {
+  // eslint-disable-next-line no-param-reassign
+  event.returnValue = isDatabaseKeySealed(databaseKeyDeps());
+});
+
 ipc.on('set-password', async (event, passPhrase, oldPhrase) => {
   const sendResponse = (response: string | undefined) => {
     event.sender.send('set-password-response', response);
@@ -1112,17 +1245,30 @@ ipc.on('set-password', async (event, passPhrase, oldPhrase) => {
     }
 
     if (isEmpty(passPhrase)) {
-      const defaultKey = getDefaultSQLKey();
-      sqlNode.setSQLPassword(defaultKey);
+      // A new key rather than one left over from before the password: that one may still open a
+      // copy of the database taken back then.
+      const newKey = createDatabaseKey(databaseKeyDeps());
+      sqlNode.setSQLPassword(newKey);
       sqlNode.removePasswordHash();
       userConfig.set('dbHasPassword', false);
       sendResponse(undefined);
     } else {
-      sqlNode.setSQLPassword(passPhrase);
+      // Recorded before the rekey, so a stop in between leaves a config that asks for the password
+      // and a key that still opens the database, which startup tries first.
+      const hadPassword = userConfig.get('dbHasPassword') === true;
+      userConfig.set('dbHasPassword', true);
+      try {
+        sqlNode.setSQLPassword(passPhrase);
+      } catch (e) {
+        if (!hadPassword) {
+          userConfig.set('dbHasPassword', false);
+        }
+        throw e;
+      }
       const newHash = PasswordUtil.generateHash(passPhrase);
       sqlNode.savePasswordHash(newHash);
       const updatedHash = sqlNode.getPasswordHash();
-      userConfig.set('dbHasPassword', true);
+      forgetDatabaseKey(databaseKeyDeps());
       sendResponse(updatedHash);
     }
   } catch (e) {
@@ -1218,13 +1364,22 @@ nativeTheme.on('updated', () => {
   mainWindow?.webContents.send('native-theme-update', nativeTheme.shouldUseDarkColors);
 });
 
-async function getThemeFromMainWindow() {
-  return new Promise(resolve => {
-    ipc.once('get-success-theme-setting', (_event, value) => {
-      resolve(value);
-    });
-    mainWindow?.webContents.send('get-theme-setting');
-  });
+function getThemeFromDb() {
+  const item = sqlNode.getItemById(SettingsKey.settingsTheme);
+
+  if (item?.value) {
+    switch (item.value) {
+      case 'classic-dark':
+      case 'classic-light':
+      case 'ocean-dark':
+      case 'ocean-light':
+        return item.value;
+      default:
+        console.info(`[getThemeFromDb] unknown theme: ${item.value}`);
+        break;
+    }
+  }
+  return 'classic-dark';
 }
 
 async function askForMediaAccess() {
@@ -1246,4 +1401,8 @@ ipc.on('media-access', async () => {
 
 ipc.handle('get-storage-profile', async (): Promise<string> => {
   return app.getPath('userData');
+});
+
+ipc.handle('app-is-packaged', async (): Promise<boolean> => {
+  return app.isPackaged;
 });

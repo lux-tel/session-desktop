@@ -5,6 +5,9 @@ import { StateType } from '../reducer';
 const getLinkPreviewEnabled = (state: StateType) =>
   state.settings.settingsBools[SettingsKey.settingsLinkPreview];
 
+const getHasGiphyIntegrationEnabled = (state: StateType) =>
+  state.settings.settingsBools[SettingsKey.hasGiphyIntegrationEnabled];
+
 const getHasBlindedMsgRequestsEnabled = (state: StateType) =>
   state.settings.settingsBools[SettingsKey.hasBlindedMsgRequestsEnabled];
 
@@ -29,11 +32,32 @@ export const getShowRecoveryPhrasePrompt = (state: StateType): boolean =>
 export const getDismissedRecoveryPhrasePrompt = (state: StateType): boolean =>
   state.settings.settingsBools[SettingsKey.dismissedRecoveryPhrasePrompt];
 
+const getViewedRecoveryPassword = (state: StateType): boolean =>
+  state.settings.settingsBools[SettingsKey.viewedRecoveryPassword];
+
+export const useViewedRecoveryPassword = () => {
+  const value = useSelector(getViewedRecoveryPassword);
+  return Boolean(value);
+};
+
+const getSentFiveMessages = (state: StateType): boolean =>
+  state.settings.settingsBools[SettingsKey.sentFiveMessages];
+
+export const useSentFiveMessages = () => {
+  const value = useSelector(getSentFiveMessages);
+  return Boolean(value);
+};
+
 export const getHideMessageRequestBanner = (state: StateType): boolean =>
   state.settings.settingsBools[SettingsKey.hideMessageRequests];
 
 export const useHasLinkPreviewEnabled = () => {
   const value = useSelector(getLinkPreviewEnabled);
+  return Boolean(value);
+};
+
+export const useHasGiphyIntegrationEnabled = () => {
+  const value = useSelector(getHasGiphyIntegrationEnabled);
   return Boolean(value);
 };
 

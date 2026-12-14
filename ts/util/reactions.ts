@@ -31,6 +31,16 @@ function hitRateLimit(): boolean {
 }
 
 /**
+ * The emoji of a reaction is used as a key of the `reacts` object of a message.
+ * A string that resolves to an inherited property of that object (`__proto__`, `constructor`,
+ * `toString`...) is never an emoji, and using it as a key would read or write that inherited
+ * property instead of a reaction.
+ */
+function canBeUsedAsReactionKey(emoji: string) {
+  return !(emoji in Object.prototype);
+}
+
+/**
  * Retrieves the original message of a reaction
  */
 const getMessageByReaction = async (
@@ -156,8 +166,19 @@ const handleMessageReaction = async ({
     return undefined;
   }
 
+  if (!canBeUsedAsReactionKey(reaction.emoji)) {
+    window?.log?.warn('Received a reaction with an invalid emoji. Ignoring it');
+    return undefined;
+  }
+
   const originalMessage = await getMessageByReaction(reaction, openGroupConversationId);
   if (!originalMessage) {
+    return undefined;
+  }
+  if (originalMessage.isMarkedAsDeleted()) {
+    window.log.debug(
+      `Received a reaction on a marked-as-deleted message. Ignoring it.${originalMessage.idForLogging()}`
+    );
     return undefined;
   }
 
@@ -274,6 +295,11 @@ const handleOpenGroupMessageReactions = async (
     return undefined;
   }
 
+  if (originalMessage.isMarkedAsDeleted()) {
+    window?.log?.debug(`Cannot react to a deleted message ${serverId}.`);
+    return undefined;
+  }
+
   if (!convo.isOpenGroupV2()) {
     window.log.warn('handleOpenGroupMessageReactions() should only be used in opengroups');
     return undefined;
@@ -287,39 +313,34 @@ const handleOpenGroupMessageReactions = async (
     const reacts: ReactionList = {};
     Object.keys(reactions).forEach(key => {
       const emoji = decodeURI(key);
+      if (!canBeUsedAsReactionKey(emoji)) {
+        window?.log?.warn('Received an opengroup reaction with an invalid emoji. Ignoring it');
+        return;
+      }
       const you = reactions[key].you || false;
+      let reactors = reactions[key].reactors ?? [];
 
       if (you) {
-        if (reactions[key]?.reactors.length > 0) {
-          const reactorsWithoutMe = reactions[key].reactors.filter(
-            reactor => !isUsAnySogsFromCache(reactor)
-          );
+        const reactorsWithoutMe = reactors.filter(reactor => !isUsAnySogsFromCache(reactor));
 
-          // If we aren't included in the reactors then remove the extra reactor to match with the SOGSReactorsFetchCount.
-          if (reactorsWithoutMe.length === SOGSReactorsFetchCount) {
-            reactorsWithoutMe.pop();
-          }
+        // If we aren't included in the reactors then remove the extra reactor to match with the SOGSReactorsFetchCount.
+        if (reactorsWithoutMe.length === SOGSReactorsFetchCount) {
+          reactorsWithoutMe.pop();
+        }
 
-          const conversationModel = originalMessage?.getConversation();
-          if (conversationModel) {
-            const me =
-              conversationModel.getUsInThatConversation() || UserUtils.getOurPubKeyStrFromCache();
-            // eslint-disable-next-line no-param-reassign
-            reactions[key].reactors = [me, ...reactorsWithoutMe];
-          }
+        const conversationModel = originalMessage?.getConversation();
+        if (conversationModel) {
+          const me =
+            conversationModel.getUsInThatConversation() || UserUtils.getOurPubKeyStrFromCache();
+          reactors = [me, ...reactorsWithoutMe];
         }
       }
-
-      const senders: Array<string> = [];
-      reactions[key].reactors.forEach(reactor => {
-        senders.push(reactor);
-      });
 
       if (reactions[key].count > 0) {
         reacts[emoji] = {
           count: reactions[key].count,
           index: reactions[key].index,
-          senders,
+          senders: [...reactors],
           you,
         };
       } else {

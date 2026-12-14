@@ -1,7 +1,3 @@
-# There is a fair bit of duplication here, but it is the best to save our github free minutes for now.
-# We could save and restore cache to different jobs but that takes roughly 3 minutes to save,
-# so better run them in parrallel instead.
-
 name: Session Desktop
 
 on:
@@ -10,14 +6,14 @@ on:
       - master
       - dev
       - "release/**"
+      - "feature/**"
       - "ci/**"
-      - feat/pro-libsession
   pull_request:
     branches:
       - dev
       - "release/**"
+      - "feature/**"
       - "ci/**"
-      - feat/pro-libsession
   workflow_dispatch:
     inputs:
       target_branch:
@@ -35,7 +31,7 @@ concurrency:
 
 jobs:
   create_draft_release_if_needed:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # we only want to publish on "push to master" or alpha releases. When we don't want to publish, we want to upload artefacts
@@ -48,7 +44,7 @@ jobs:
       version_tag: ${{ steps.get_version.outputs.VERSION_TAG }}
     steps:
       - name: Checkout git repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         if: ${{ env.SHOULD_PUBLISH == 'true' || env.SHOULD_PUBLISH_ALPHA == 'true' }}
         # We only need a few files in this run, no point cloning everything
         with:
@@ -58,7 +54,6 @@ jobs:
             build/release-notes-alpha.md
           sparse-checkout-cone-mode: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_branch || github.ref  }}
-          submodules: 'recursive'
 
       - name: Get version tag from package.json
         # Make sure to skip this step if we do not want to make a release, as the other jobs will otherwise create a release.
@@ -83,10 +78,46 @@ jobs:
           makeLatest: false
           omitBodyDuringUpdate: true
           omitNameDuringUpdate: true
+          commit: master # needed so that the "target" of the release is correct on github
+
+  lint:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout git repo
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_branch || github.ref  }}
+          submodules: "recursive"
+
+      - name: Setup
+        uses: ./actions/setup
+        with:
+          cache_suffix: "linux_x64"
+
+      - name: Setup ESLint cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .eslintcache
+          key: eslint-${{ hashFiles('pnpm-lock.yaml', 'patches/**', '.eslintrc.js', '.eslint/**') }}
+          restore-keys: |
+            eslint-
+
+      - name: Ensure pnpm-lock.yaml has no duplicates
+        run: pnpm dedupe --check
+
+      - name: Format & Lint
+        run: pnpm run lint
+
+      - name: Validate formatting & linting changed no files
+        run: git diff --exit-code
 
   build_linux:
-    runs-on: ubuntu-22.04
+    # We want to run the linux builds at the same time as linting for faster dev iteration
     needs: [create_draft_release_if_needed]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -94,29 +125,24 @@ jobs:
         include:
           - identifier: deb
             electron_target: deb
-            cache_suffix: linux-deb
             is_qa: false
             generate_release_metadata: true
           - identifier: rpm
             electron_target: rpm
-            cache_suffix: linux-rpm
             is_qa: false
             generate_release_metadata: true
           - identifier: AppImage
             electron_target: AppImage
-            cache_suffix: linux-AppImage
             is_qa: false
             generate_release_metadata: true
           - identifier: freebsd
             electron_target: freebsd
-            cache_suffix: linux-freebsd
             is_qa: false
             generate_release_metadata: false
           # Note: this deb-qa is currently broken. The deb and deb-qa are currently overwriting each others
           # during build-release-publish and maybe the upload-artefact too.
           # - identifier: deb-qa
           #   electron_target: deb
-          #   cache_suffix: linux-deb
           #   is_qa: true
           #   generate_release_metadata: false
     name: "${{ matrix.identifier }}"
@@ -124,41 +150,40 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       USE_HARD_LINKS: false # see https://github.com/electron-userland/electron-builder/issues/7093
+      SESSION_GIPHY_API_KEY: ${{ secrets.SESSION_GIPHY_API_KEY }}
 
     steps:
-      - run: git config --global core.autocrlf false
-
       - name: Checkout git repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_branch || github.ref  }}
-          submodules: 'recursive'
+          submodules: "recursive"
+
+      - name: Setup
+        uses: ./actions/setup
+        with:
+          # All the x64 linux build run on the same machine so the setup cache is the same
+          cache_suffix: "linux_x64"
 
       - name: Custom build for QA if needed
         if: ${{ matrix.is_qa == true }}
         uses: ./actions/sed_for_qa
 
-      - name: Setup & Build
-        uses: ./actions/setup_and_build
-        with:
-          cache_suffix: ${{ matrix.cache_suffix }}
+      - name: Enforce static builds for libsession-util-nodejs
+        uses: ./actions/enforce_static_builds
 
-      - name: Lint Files
-        # no need to lint files on all platforms
-        run: yarn lint
-
-      - name: Enforce yarn.lock has no duplicates
-        uses: ./actions/deduplicate_fail
+      - name: Build
+        run: pnpm run build
 
         # we want to test on all platforms since some are testing the rendered menus (and are dependent on the platform)
       - name: Unit Test
-        run: yarn test
+        run: pnpm run test
 
       - name: Make release build but do not publish ${{ matrix.identifier }}
         # we do want this part to run only when version_tag is unset (i.e. we are not making a release)
         if: ${{ needs.create_draft_release_if_needed.outputs.version_tag == ''  }}
         run: |
-          sed -i 's/"target": "deb"/"target": "${{ matrix.electron_target }}"/g' package.json && yarn build-release
+          sed -i 's/"target": "deb"/"target": "${{ matrix.electron_target }}"/g' package.json && pnpm run build-release
 
       - name: Upload artefacts ${{ matrix.identifier }}
         # we do want this part to run only when version_tag is unset (i.e. we are not making a release)
@@ -170,7 +195,7 @@ jobs:
       - name: Make release build & publish ${{ matrix.identifier }}
         if: ${{ needs.create_draft_release_if_needed.outputs.version_tag != '' }}
         run: |
-          sed -i 's/"target": "deb"/"target": "${{ matrix.electron_target }}"/g' package.json && yarn build-release-publish
+          sed -i 's/"target": "deb"/"target": "${{ matrix.electron_target }}"/g' package.json && pnpm run build-release-publish
 
       - name: Backup release metadata
         # only run this on "push" to "master" or alpha releases
@@ -180,7 +205,7 @@ jobs:
         if: ${{ needs.create_draft_release_if_needed.outputs.version_tag != '' && matrix.generate_release_metadata == true }}
         shell: bash
         run: |
-          mv dist/latest-linux.yml dist/latest-linux-${{ matrix.electron_target }}-${{ github.sha }}.yml
+          mv release/latest-linux.yml release/latest-linux-${{ matrix.electron_target }}-${{ github.sha }}.yml
 
       - name: Upload release metadata
         # only run this on "push" to "master" or alpha releases
@@ -188,7 +213,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: latest-linux-${{ matrix.electron_target }}-${{ github.sha }}.yml
-          path: dist/latest-linux-${{ matrix.electron_target }}-${{ github.sha }}.yml
+          path: release/latest-linux-${{ matrix.electron_target }}-${{ github.sha }}.yml
 
   post_build_linux:
     needs: [create_draft_release_if_needed, build_linux]
@@ -198,7 +223,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout git repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         # We only need a few files in this run, no point cloning everything
         with:
           sparse-checkout: |
@@ -206,13 +231,12 @@ jobs:
             build/setup-release-combine.sh
           sparse-checkout-cone-mode: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_branch || github.ref  }}
-          submodules: 'recursive'
 
       - name: Download release metadata
         uses: actions/download-artifact@v4
         with:
           pattern: latest-linux-*-${{ github.sha }}.yml
-          path: dist
+          path: release
           merge-multiple: true
 
       - name: Combine release metadata
@@ -224,7 +248,7 @@ jobs:
         with:
           # the if at the job level checks that version_tag is not empty
           tag: v${{ needs.create_draft_release_if_needed.outputs.version_tag }}
-          artifacts: "dist/latest-linux.yml"
+          artifacts: "release/latest-linux.yml"
           draft: true # important to keep this, so we **NEVER** make a live release through the CI
           allowUpdates: true
           omitNameDuringUpdate: true
@@ -235,32 +259,42 @@ jobs:
 
   build_windows:
     runs-on: windows-2022
-    needs: [create_draft_release_if_needed]
+    needs: [create_draft_release_if_needed, lint]
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SESSION_GIPHY_API_KEY: ${{ secrets.SESSION_GIPHY_API_KEY }}
     name: "windows x64"
     steps:
       - run: git config --global core.autocrlf false
+      - run: git config --global core.eol lf
+
+      # Not having this will break the windows build because the PATH won't be set by msbuild.
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        if: runner.os == 'Windows'
 
       - name: Checkout git repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_branch || github.ref  }}
-          submodules: 'recursive'
+          submodules: "recursive"
 
-      - name: Setup & Build
-        uses: ./actions/setup_and_build
+      - name: Setup
+        uses: ./actions/setup
         with:
           cache_suffix: "windows_x64"
 
+      - name: Build
+        run: pnpm run build
+
         # we want to test on all platforms since some are testing the rendered menus (and are dependent on the platform)
       - name: Unit Test
-        run: yarn test
+        run: pnpm run test-hoisted
 
       - name: Make release build but do not publish
         # always run this, except on "push" to "master" or alpha releases
         if: ${{ needs.create_draft_release_if_needed.outputs.version_tag == ''  }}
-        run: yarn build-release
+        run: pnpm run build-release
 
       - name: Upload artefacts
         # we do want this part to run only when version_tag is unset (i.e. we are not making a release)
@@ -271,7 +305,7 @@ jobs:
 
       - name: Make release build & publish
         if: ${{ needs.create_draft_release_if_needed.outputs.version_tag != '' }}
-        run: yarn build-release-publish # No other args needed for windows publish
+        run: pnpm run build-release-publish # No other args needed for windows publish
 
   # We want both arm64 and intel mac builds, and according to this https://docs.github.com/en/actions/using-github-hosted-runners/using-github-hosted-runners/about-github-hosted-runners#supported-runners-and-hardware-resources macos-14 and above is always arm64 and macos-15 is the last intel runner
   # NOTE x64 builds made on an arm64 host will not bundle the native modules correctly https://github.com/electron-userland/electron-builder/issues/8646
@@ -281,7 +315,7 @@ jobs:
         include:
           - architecture: arm64
             cache_suffix: mac-arm64
-            runner: macos-14
+            runner: macos-15
 
           - architecture: x64
             cache_suffix: mac-x64
@@ -289,7 +323,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     name: "${{ matrix.architecture }}"
 
-    needs: [create_draft_release_if_needed]
+    needs: [create_draft_release_if_needed, lint]
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
@@ -297,23 +331,34 @@ jobs:
       SIGNING_APPLE_ID: ${{ secrets.SIGNING_APPLE_ID }}
       SIGNING_APP_PASSWORD: ${{ secrets.SIGNING_APP_PASSWORD }}
       SIGNING_TEAM_ID: ${{ secrets.SIGNING_TEAM_ID }}
+      SESSION_GIPHY_API_KEY: ${{ secrets.SESSION_GIPHY_API_KEY }}
+      # Native modules compiled here target the runner's macOS unless told otherwise.
+      # Keep in sync with mac.minimumSystemVersion in package.json. pnpm reuses the module it built
+      # from the cached store: a change here needs the macOS `node-cache-*` caches deleted.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - run: git config --global core.autocrlf false
 
       - name: Checkout git repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_branch || github.ref  }}
-          submodules: 'recursive'
+          submodules: "recursive"
 
-      - name: Setup & Build
-        uses: ./actions/setup_and_build
+      - name: Setup
+        uses: ./actions/setup
         with:
           cache_suffix: ${{ matrix.cache_suffix }}
 
+      - name: Enforce static builds for libsession-util-nodejs
+        uses: ./actions/enforce_static_builds
+
+      - name: Build
+        run: pnpm run build
+
         # we want to test on all platforms since some are testing the rendered menus (and are dependent on the platform)
       - name: Unit Test
-        run: yarn test
+        run: pnpm run test
 
       - name: Make release build ${{ matrix.architecture }}
         uses: ./actions/make_release_build
@@ -329,7 +374,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout git repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         # We only need a few files in this run, no point cloning everything
         with:
           sparse-checkout: |
@@ -337,13 +382,12 @@ jobs:
             build/setup-release-combine.sh
           sparse-checkout-cone-mode: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_branch || github.ref  }}
-          submodules: 'recursive'
 
       - name: Download release metadata
         uses: actions/download-artifact@v4
         with:
           pattern: latest-mac-*-${{ github.sha }}.yml
-          path: dist
+          path: release
           merge-multiple: true
 
       - name: Combine release metadata
@@ -355,7 +399,7 @@ jobs:
         # the if at the job level checks that version_tag is not empty
         with:
           tag: v${{ needs.create_draft_release_if_needed.outputs.version_tag }}
-          artifacts: "dist/latest-mac.yml"
+          artifacts: "release/latest-mac.yml"
           draft: true # important to keep this, so we **NEVER** make a live release through the CI
           allowUpdates: true
           omitNameDuringUpdate: true

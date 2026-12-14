@@ -14,6 +14,7 @@ import {
 } from '../../messages/outgoing/visibleMessage/VisibleMessage';
 import { UserSync } from '../job_runners/jobs/UserSyncJob';
 import { longOrNumberToNumber } from '../../../types/long/longOrNumberToNumber';
+import type { Reaction } from '../../../types/Reaction';
 
 export const forceSyncConfigurationNowIfNeeded = async (waitForMessageSent = false) => {
   return new Promise(resolve => {
@@ -41,7 +42,7 @@ export const forceSyncConfigurationNowIfNeeded = async (waitForMessageSent = fal
 };
 
 const buildSyncVisibleMessage = (
-  identifier: string,
+  dbMessageIdentifier: string,
   dataMessage: SignalService.DataMessage,
   createAtNetworkTimestamp: number,
   syncTarget: string,
@@ -70,18 +71,37 @@ const buildSyncVisibleMessage = (
       digest,
     };
   }) as Array<AttachmentPointerWithUrl>;
-  const quote = (dataMessage.quote as Quote) || undefined;
+  const quote = dataMessage.quote
+    ? ({ author: dataMessage.quote.author, timestamp: dataMessage.quote.id } as Quote)
+    : undefined;
   const preview = (dataMessage.preview as Array<PreviewWithAttachmentUrl>) || [];
+  const communityInvitation = dataMessage.communityInvitation
+    ? {
+        url: dataMessage.communityInvitation.url,
+        name: dataMessage.communityInvitation.name,
+      }
+    : undefined;
+
+  const reaction: Reaction | undefined = dataMessage.reaction?.emoji
+    ? {
+        action: dataMessage.reaction.action,
+        author: dataMessage.reaction.author,
+        emoji: dataMessage.reaction.emoji,
+        id: longOrNumberToNumber(dataMessage.reaction.id),
+      }
+    : undefined;
 
   return new VisibleMessage({
-    identifier,
+    dbMessageIdentifier,
     createAtNetworkTimestamp,
     attachments,
     body,
     quote,
     preview,
+    reaction,
     userProfile: null, // this is a synced message, so we do not need to include the userProfile
     syncTarget,
+    communityInvitation,
     expireTimer: expireUpdate.expirationTimer,
     expirationType: expireUpdate.expirationType,
     outgoingProMessageDetails: proMessage ?? null,
@@ -89,7 +109,7 @@ const buildSyncVisibleMessage = (
 };
 
 const buildSyncExpireTimerMessage = (
-  identifier: string,
+  dbMessageIdentifier: string,
   createAtNetworkTimestamp: number,
   expireUpdate: DisappearingMessageUpdate,
   syncTarget: string
@@ -97,7 +117,7 @@ const buildSyncExpireTimerMessage = (
   const { expirationType, expirationTimer: expireTimer } = expireUpdate;
 
   return new ExpirationTimerUpdateMessage({
-    identifier,
+    dbMessageIdentifier,
     createAtNetworkTimestamp,
     expirationType,
     expireTimer,
@@ -112,7 +132,7 @@ export type SyncMessageType =
   | UnsendMessage;
 
 export const buildSyncMessage = (
-  identifier: string,
+  dbMessageIdentifier: string,
   dataMessage: SignalService.DataMessage,
   syncTarget: string,
   sentTimestamp: number,
@@ -134,7 +154,7 @@ export const buildSyncMessage = (
     !isEmpty(expireUpdate)
   ) {
     const expireTimerSyncMessage = buildSyncExpireTimerMessage(
-      identifier,
+      dbMessageIdentifier,
       timestamp,
       expireUpdate,
       syncTarget
@@ -144,7 +164,7 @@ export const buildSyncMessage = (
   }
 
   const visibleSyncMessage = buildSyncVisibleMessage(
-    identifier,
+    dbMessageIdentifier,
     dataMessage,
     timestamp,
     syncTarget,

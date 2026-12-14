@@ -1,6 +1,6 @@
 /* eslint-disable no-await-in-loop */
 import { ContactInfoGet, GroupPubkeyType, UserGroupsGet } from 'libsession_util_nodejs';
-import { compact, difference, isEmpty, isNil, isNumber } from 'lodash';
+import { compact, difference, isEmpty, isNil, isNumber, partition } from 'lodash';
 import { ConfigDumpData } from '../data/configDump/configDump';
 import { SettingsKey } from '../data/settings-key';
 import { deleteAllMessagesByConvoIdNoConfirmation } from '../interactions/conversationInteractions';
@@ -61,7 +61,9 @@ import {
   getCachedUserConfig,
   UserConfigWrapperActions,
 } from '../webworker/workers/browser/libsession/libsession_worker_userconfig_interface';
-import { proBackendDataActions } from '../state/ducks/proBackendData';
+import { reconcileProProof } from '../state/ducks/proBackendData';
+import { ed25519Str } from '../session/utils/String';
+import { isErasedGroupStub } from './erasedGroupStub';
 
 type IncomingUserResult = {
   needsPush: boolean;
@@ -108,14 +110,21 @@ async function printDumpForDebug(prefix: string, variant: ConfigWrapperObjectTyp
   window.log.info(prefix, StringUtils.toHex(metaGroupDumps));
 }
 
+/**
+ * Note the `mergedCount` in the result. libSession's `merge()` reports which hashes it actually
+ * took in, and a message it could not merge is simply absent from that list — no throw, no error.
+ * So 2-of-3 looks exactly like 3-of-3 to a caller that only checks for an exception, and anything
+ * relying on "we incorporated what we fetched" has to compare the counts instead.
+ */
 async function mergeUserConfigsWithIncomingUpdates(
   incomingConfigs: Array<RetrieveMessageItemWithNamespace>
-): Promise<Map<ConfigWrapperUser, IncomingUserResult>> {
+): Promise<{ results: Map<ConfigWrapperUser, IncomingUserResult>; mergedCount: number }> {
   // first, group by namespaces so we do a single merge call
   // Note: this call throws if given a non user kind as this function should only handle user variants/kinds
   const groupedByNamespaces = byUserNamespace(incomingConfigs);
 
   const groupedResults: Map<ConfigWrapperUser, IncomingUserResult> = new Map();
+  let mergedCount = 0;
 
   const us = UserUtils.getOurPubKeyStrFromCache();
 
@@ -144,18 +153,32 @@ async function mergeUserConfigsWithIncomingUpdates(
       // the GenericWrapperActions
       switch (variant) {
         case 'UserConfig': {
+          // Watches both the access expiry and the prepaid marker. The prepaid marker matters on its
+          // own: another device's purchase syncs one before the expiry moves, which is exactly when we
+          // want to re-read our status. The auto-renewing flag is deliberately not watched — a change
+          // there re-derives the display from the value we just received, so fetching would confirm what
+          // we were already told.
+          //
           // Note: those `?? 0` is here because android sets it to 0 even if it should be unset.
           const proAccessExpiryBefore = (await UserConfigWrapperActions.getProAccessExpiry()) ?? 0;
           hashesMerged = await UserConfigWrapperActions.merge(toMerge);
           const proAccessExpiryAfter = (await UserConfigWrapperActions.getProAccessExpiry()) ?? 0;
 
-          if (proAccessExpiryBefore !== proAccessExpiryAfter) {
-            window.log.debug(
-              `[mergeConfigsWithInboxUpdates] proAccessExpiry changed from ${proAccessExpiryBefore} to ${proAccessExpiryAfter}. Refreshing our pro details.`
-            );
-            window.inboxStore?.dispatch(
-              proBackendDataActions.refreshGetProDetailsFromProBackend({}) as any
-            );
+          const accessExpiryChanged = proAccessExpiryBefore !== proAccessExpiryAfter;
+
+          if (accessExpiryChanged) {
+            // The expiry-changed proof nudge, called directly rather than left to the status fetch above
+            // as a side effect. Every completed fetch does end with a reconcile, but that fetch is
+            // floored and a dropped one never reaches its callback, so the nudge has to hold whether or
+            // not the fetch ran.
+            //
+            // It is the one edge from config to the proof loop, and it is load-bearing: if the
+            // account had lapsed and the proof expired, `pro_renewal_target` returns nothing and the
+            // loop sits dormant with no wake. A synced expiry that advances means it would now say
+            // "renew now", and nothing else re-evaluates that. A nudge the reconcile ignores (valid
+            // proof, future target) is a harmless no-op, so any change is nudged, not just
+            // past -> future.
+            void reconcileProProof();
           }
 
           break;
@@ -172,6 +195,8 @@ async function mergeUserConfigsWithIncomingUpdates(
         default:
           assertUnreachable(variant, `mergeConfigsWithInboxUpdates unhandled case "${variant}"`);
       }
+
+      mergedCount += hashesMerged.length;
 
       const needsDump = await UserGenericWrapperActions.needsDump(variant);
       const needsPush = await UserGenericWrapperActions.needsPush(variant);
@@ -197,7 +222,7 @@ async function mergeUserConfigsWithIncomingUpdates(
       groupedResults.set(variant, incomingConfResult);
     }
 
-    return groupedResults;
+    return { results: groupedResults, mergedCount };
   } catch (e) {
     window.log.error('mergeConfigsWithIncomingUpdates failed with', e);
     throw e;
@@ -700,8 +725,21 @@ async function handleSingleGroupUpdateToLeave(toLeave: GroupPubkeyType) {
  * Called when we just got a userGroups merge from the network. We need to apply the changes to our local state. (i.e. DB and redux slice of 03 groups)
  */
 async function handleGroupUpdate(_latestEnvelopeTimestamp: number) {
+  // Finish the erase the merge undid: a stub must never become a conversation, and leaving it out
+  // of the wrapper's list below removes any conversation we still have for it
+  const [erasedGroupStubs, allGroupsInWrapper] = partition(
+    await UserGroupsWrapperActions.getAllGroups(),
+    isErasedGroupStub
+  );
+  for (let index = 0; index < erasedGroupStubs.length; index++) {
+    const stub = erasedGroupStubs[index];
+    window.log.warn(
+      `Erasing ${ed25519Str(stub.pubkeyHex)}: the merge recreated it after another device erased it`
+    );
+    await UserGroupsWrapperActions.eraseGroup(stub.pubkeyHex);
+  }
+
   // first let's check which groups needs to be joined or left by doing a diff of what is in the wrapper and what is in the DB
-  const allGroupsInWrapper = await UserGroupsWrapperActions.getAllGroups();
   const allGroupsIdsInDb = ConvoHub.use()
     .getConversations()
     .map(m => m.id)
@@ -967,11 +1005,16 @@ async function processUserMergingResults(results: Map<ConfigWrapperUser, Incomin
   }
 }
 
+/**
+ * @returns whether every message handed in was actually merged. A partial merge is not an error
+ * here — libSession skips what it can't take and carries on, which is what we want — but the
+ * caller must be able to tell, because "no exception" does not mean "all of it landed".
+ */
 async function handleUserConfigMessagesViaLibSession(
   configMessages: Array<RetrieveMessageItemWithNamespace>
-) {
+): Promise<boolean> {
   if (isEmpty(configMessages)) {
-    return;
+    return true;
   }
 
   window?.log?.debug(
@@ -983,8 +1026,16 @@ async function handleUserConfigMessagesViaLibSession(
     )}`
   );
 
-  const incomingMergeResult = await mergeUserConfigsWithIncomingUpdates(configMessages);
-  await processUserMergingResults(incomingMergeResult);
+  const { results, mergedCount } = await mergeUserConfigsWithIncomingUpdates(configMessages);
+  await processUserMergingResults(results);
+
+  if (mergedCount !== configMessages.length) {
+    window.log.warn(
+      `handleUserConfigMessagesViaLibSession: merged ${mergedCount}/${configMessages.length} config messages`
+    );
+  }
+
+  return mergedCount === configMessages.length;
 }
 
 async function updateOurProfileFromLibSession({

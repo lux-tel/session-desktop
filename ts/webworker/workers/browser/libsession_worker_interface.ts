@@ -470,6 +470,10 @@ export const MetaGroupWrapperActions: MetaGroupWrapperActionsCalls = {
     callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'push']) as Promise<
       ReturnType<MetaGroupWrapperActionsCalls['push']>
     >,
+  pushForRecovery: async (groupPk: GroupPubkeyType) =>
+    callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'pushForRecovery']) as Promise<
+      ReturnType<MetaGroupWrapperActionsCalls['pushForRecovery']>
+    >,
   needsDump: async (groupPk: GroupPubkeyType) =>
     callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'needsDump']) as Promise<
       ReturnType<MetaGroupWrapperActionsCalls['needsDump']>
@@ -630,6 +634,10 @@ export const MetaGroupWrapperActions: MetaGroupWrapperActionsCalls = {
     callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'keysNeedsRekey']) as Promise<
       ReturnType<MetaGroupWrapperActionsCalls['keysNeedsRekey']>
     >,
+  keysRekeyPending: async (groupPk: GroupPubkeyType) =>
+    callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'keysRekeyPending']) as Promise<
+      ReturnType<MetaGroupWrapperActionsCalls['keysRekeyPending']>
+    >,
   keyGetAll: async (groupPk: GroupPubkeyType) =>
     callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'keyGetAll']) as Promise<
       ReturnType<MetaGroupWrapperActionsCalls['keyGetAll']>
@@ -641,6 +649,29 @@ export const MetaGroupWrapperActions: MetaGroupWrapperActionsCalls = {
   activeHashes: async (groupPk: GroupPubkeyType) =>
     callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'activeHashes']) as Promise<
       ReturnType<MetaGroupWrapperActionsCalls['activeHashes']>
+    >,
+  activeHashesByConfig: async (groupPk: GroupPubkeyType) =>
+    callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'activeHashesByConfig']) as Promise<
+      ReturnType<MetaGroupWrapperActionsCalls['activeHashesByConfig']>
+    >,
+  activeKeyMessages: async (groupPk: GroupPubkeyType) =>
+    callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'activeKeyMessages']) as Promise<
+      ReturnType<MetaGroupWrapperActionsCalls['activeKeyMessages']>
+    >,
+  keysReplaceMessageHash: async (
+    groupPk: GroupPubkeyType,
+    storedHash: string,
+    returnedHash: string
+  ) =>
+    callLibSessionWorker([
+      `MetaGroupConfig-${groupPk}`,
+      'keysReplaceMessageHash',
+      storedHash,
+      returnedHash,
+    ]) as Promise<ReturnType<MetaGroupWrapperActionsCalls['keysReplaceMessageHash']>>,
+  keysUnretainedHashes: async (groupPk: GroupPubkeyType) =>
+    callLibSessionWorker([`MetaGroupConfig-${groupPk}`, 'keysUnretainedHashes']) as Promise<
+      ReturnType<MetaGroupWrapperActionsCalls['keysUnretainedHashes']>
     >,
   loadKeyMessage: async (
     groupPk: GroupPubkeyType,
@@ -773,17 +804,37 @@ export const ProWrapperActions: ProActionsCalls = {
     callLibSessionWorker(['Pro', 'proFeaturesForMessage', first]) as Promise<
       ReturnType<ProActionsCalls['proFeaturesForMessage']>
     >,
-  proProofRequestBody: async first =>
-    callLibSessionWorker(['Pro', 'proProofRequestBody', first]) as Promise<
-      ReturnType<ProActionsCalls['proProofRequestBody']>
+  proProofRequest: async first =>
+    callLibSessionWorker(['Pro', 'proProofRequest', first]) as Promise<
+      ReturnType<ProActionsCalls['proProofRequest']>
     >,
-  proRevocationsRequestBody: async first =>
-    callLibSessionWorker(['Pro', 'proRevocationsRequestBody', first]) as Promise<
-      ReturnType<ProActionsCalls['proRevocationsRequestBody']>
+  proRevocationsRequest: async first =>
+    callLibSessionWorker(['Pro', 'proRevocationsRequest', first]) as Promise<
+      ReturnType<ProActionsCalls['proRevocationsRequest']>
     >,
-  proStatusRequestBody: async first =>
-    callLibSessionWorker(['Pro', 'proStatusRequestBody', first]) as Promise<
-      ReturnType<ProActionsCalls['proStatusRequestBody']>
+  proStatusRequest: async first =>
+    callLibSessionWorker(['Pro', 'proStatusRequest', first]) as Promise<
+      ReturnType<ProActionsCalls['proStatusRequest']>
+    >,
+  parseProProofResponse: async first =>
+    callLibSessionWorker(['Pro', 'parseProProofResponse', first]) as Promise<
+      ReturnType<ProActionsCalls['parseProProofResponse']>
+    >,
+  parseRevocationsResponse: async first =>
+    callLibSessionWorker(['Pro', 'parseRevocationsResponse', first]) as Promise<
+      ReturnType<ProActionsCalls['parseRevocationsResponse']>
+    >,
+  parseProStatusResponse: async first =>
+    callLibSessionWorker(['Pro', 'parseProStatusResponse', first]) as Promise<
+      ReturnType<ProActionsCalls['parseProStatusResponse']>
+    >,
+  providerUrls: async first =>
+    callLibSessionWorker(['Pro', 'providerUrls', first]) as Promise<
+      ReturnType<ProActionsCalls['providerUrls']>
+    >,
+  visiblePlatforms: async () =>
+    callLibSessionWorker(['Pro', 'visiblePlatforms']) as Promise<
+      ReturnType<ProActionsCalls['visiblePlatforms']>
     >,
 };
 
@@ -793,10 +844,6 @@ export const BlindingActions: BlindingActionsCalls = {
   blindVersionPubkey: async (opts: Parameters<BlindingActionsCalls['blindVersionPubkey']>[0]) =>
     callLibSessionWorker(['Blinding', 'blindVersionPubkey', opts]) as Promise<
       ReturnType<BlindingActionsCalls['blindVersionPubkey']>
-    >,
-  blindVersionSign: async (opts: Parameters<BlindingActionsCalls['blindVersionSign']>[0]) =>
-    callLibSessionWorker(['Blinding', 'blindVersionSign', opts]) as Promise<
-      ReturnType<BlindingActionsCalls['blindVersionSign']>
     >,
   blindVersionSignRequest: async (
     opts: Parameters<BlindingActionsCalls['blindVersionSignRequest']>[0]

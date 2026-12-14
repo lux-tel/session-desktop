@@ -208,7 +208,7 @@ export function areAllAttachmentsVisual(
   return true;
 }
 
-export function getAlt(attachment: AttachmentType): string {
+export function getAlt(attachment: Pick<AttachmentType, 'contentType'>): string {
   return isVideoAttachment(attachment)
     ? AriaLabels.screenshotVideoInMsg
     : AriaLabels.imageAttachmentAlt;
@@ -270,25 +270,23 @@ export const isVoiceMessage = (attachment: Pick<Attachment, 'flags'>): boolean =
   return hasFlag;
 };
 
-export const save = ({
+export async function save({
   attachment,
-  document,
   index,
   timestamp,
 }: {
   attachment: AttachmentType;
-  document: Document;
   index: number;
   getAbsolutePath: (relativePath: string) => string;
   timestamp?: number;
-}): void => {
+}) {
   const isObjectURLRequired = isUndefined(attachment.fileName);
   const filename = getSuggestedFilename({ attachment, timestamp, index });
-  saveURLAsFile({ url: attachment.url, filename, document });
+  await saveURLAsFile({ url: attachment.url, filename });
   if (isObjectURLRequired) {
     URL.revokeObjectURL(attachment.url);
   }
-};
+}
 
 export const getSuggestedFilename = ({
   attachment,

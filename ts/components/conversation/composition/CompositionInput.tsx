@@ -15,6 +15,7 @@ import { isUndefined } from 'lodash';
 import { useDebouncedSpellcheck } from '../../../hooks/useDebouncedSpellcheck';
 import { useDebouncedSelectAllOnTripleClickHandler } from '../../../hooks/useDebouncedSelectAllOnTripleClickHandler';
 import { useHistory } from '../../../hooks/useHistory';
+import { focusVisibleDisabled } from '../../../styles/focusVisible';
 
 enum DATA_ATTRIBUTE {
   NODE = 'data-con-node',
@@ -72,7 +73,7 @@ function setCaretAtHtmlIndex(el: HTMLElement, idx: number) {
     }
     marker.parentNode?.removeChild(marker);
   }
-  el.focus();
+  refocus(el);
 }
 
 /**
@@ -170,8 +171,12 @@ function replaceCaret(el: HTMLElement) {
       sel.removeAllRanges();
       sel.addRange(range);
     }
-    el.focus();
+    refocus(el);
   }
+}
+
+function refocus(el: HTMLElement) {
+  el.focus();
 }
 
 function ConSpan(props: ConvoSpanProps) {
@@ -236,9 +241,9 @@ export type ContentEditableEvent = ContentEditableEventWithoutTarget & {
 };
 
 export interface CompositionInputRef {
-  /** Focus the input */
   focus: () => void;
-  getCaretCoordinates: () => { left: number; top: number } | null;
+  /** The caret's own box, in viewport coordinates — what a popover anchored to the caret is placed against. */
+  getCaretRect: () => DOMRect | null;
   /**
    * Get the basic visible text.
    *
@@ -357,7 +362,7 @@ const UnstyledCompositionInput = forwardRef<CompositionInputRef, ContentEditable
           return clone.innerText;
         },
 
-        getCaretCoordinates: () => {
+        getCaretRect: () => {
           const el = elRef.current;
           const sel = window.getSelection();
           if (!el || !sel || !sel.rangeCount || !el.contains(sel.anchorNode)) {
@@ -378,7 +383,7 @@ const UnstyledCompositionInput = forwardRef<CompositionInputRef, ContentEditable
             }
           }
 
-          return { left: rect.left + window.pageXOffset, top: rect.bottom + window.pageYOffset };
+          return rect;
         },
 
         getCaretIndex: () => {
@@ -505,7 +510,23 @@ const UnstyledCompositionInput = forwardRef<CompositionInputRef, ContentEditable
         }
 
         if (isElementNode(node) && node?.tagName === 'BR') {
-          markNodeForDeletion(nodesToDelete, 'BR tag is forbidden', node);
+          /**
+           * Chromium adds a trailing BR as a placeholder when the last line is empty (eg. after deleting the
+           * only character of the last line). Without a placeholder a trailing "\n" is not rendered as an
+           * empty line and the caret jumps to the previous line, so swap the BR for a "\n" text node.
+           * This is the same placeholder Chromium inserts when pressing enter at the end of the input.
+           */
+          const prev = node.previousSibling;
+          if (
+            !node.nextSibling &&
+            prev &&
+            prev.nodeType === Node.TEXT_NODE &&
+            prev.nodeValue?.endsWith('\n')
+          ) {
+            node.replaceWith(document.createTextNode('\n'));
+          } else {
+            markNodeForDeletion(nodesToDelete, 'BR tag is forbidden', node);
+          }
           continue;
         }
 
@@ -940,6 +961,9 @@ const CompositionInput = styled(UnstyledCompositionInput)<{
     color: var(--text-secondary-color);
     font-size: inherit;
   }
+
+  // the caret is already there to say that this is focused
+  ${focusVisibleDisabled()}
 `;
 
 export default CompositionInput;

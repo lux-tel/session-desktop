@@ -8,6 +8,7 @@ import { nativeEmojiData } from '../../../../util/emoji';
 import { useSelectedIsPublic } from '../../../../state/selectors/selectedConversation';
 import { shortenDisplayName } from '../../../../session/profile_manager/ShortenDisplayName';
 import type { TrArgs } from '../../../../localization/localeTools';
+import { createButtonOnKeyDownForClickEventHandler } from '../../../../util/keyboardShortcuts';
 
 export const StyledPopupContainer = styled.div`
   display: flex;
@@ -81,6 +82,21 @@ const getI18nComponentProps = (
   }
 };
 
+/**
+ * How many senders other than us the hover text names for that many reactors.
+ * Keep in sync with getI18nComponentProps.
+ */
+export const reactionPopupNamesNeeded = (isYou: boolean, numberOfReactors: number): number => {
+  switch (numberOfReactors) {
+    case 1:
+      return isYou ? 0 : 1;
+    case 2:
+      return isYou ? 1 : 2;
+    default:
+      return isYou ? 0 : 1;
+  }
+};
+
 type Props = {
   messageId: string;
   emoji: string;
@@ -107,8 +123,10 @@ export const ReactionPopup = (props: Props) => {
     [hasMe, contacts, count, emoji, emojiName]
   );
 
+  const onKeyDown = createButtonOnKeyDownForClickEventHandler(onClick);
+
   return (
-    <StyledPopupContainer onClick={onClick}>
+    <StyledPopupContainer onClick={onClick} onKeyDown={onKeyDown}>
       <Localizer {...i18nProps} />
       <StyledEmoji role={'img'} aria-label={emojiAriaLabel}>
         {emoji}

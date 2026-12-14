@@ -39,7 +39,7 @@ import {
   isProCTAFeatureVariant,
 } from './cta/types';
 import { getFeatureFlag } from '../../state/ducks/types/releasedFeaturesReduxTypes';
-import { showLinkVisitWarningDialog } from './OpenUrlModal';
+import { openUrlNoDialog, showLinkVisitWarningDialog } from './OpenUrlModal';
 import { APP_URL, DURATION } from '../../session/constants';
 import { Data } from '../../data/data';
 import { getUrlInteractionsForUrl, URLInteraction } from '../../util/urlHistory';
@@ -69,14 +69,18 @@ export const StyledScrollDescriptionContainer = styled.div`
   color: var(--text-secondary-color);
 `;
 
-const StyledCTAImage = styled.img`
+const StyledCTAImage = styled.img<{ $withSmallGradient?: boolean }>`
   width: 100%;
   height: 100%;
   object-fit: cover;
   object-position: right center;
   background-color: var(--primary-color);
 
-  mask-image: linear-gradient(to bottom, black 66%, transparent 97%);
+  ${props =>
+    props.$withSmallGradient
+      ? 'mask-image: linear-gradient(to bottom, black 90%, transparent 97%);'
+      : 'mask-image: linear-gradient(to bottom, black 66%, transparent 97%);'}
+
   mask-size: 100% 100%;
 `;
 
@@ -127,6 +131,14 @@ function isVariantWithActionButton(variant: CTAVariant): boolean {
   ].includes(variant);
 }
 
+function isVariantWithCloseButton(variant: CTAVariant): boolean {
+  return variant !== CTAVariant.DONATE_APPEAL;
+}
+
+function isVariantWhichClosesOnOutsideClick(variant: CTAVariant): boolean {
+  return variant !== CTAVariant.DONATE_APPEAL;
+}
+
 function getImage(variant: CTAVariant): ReactNode {
   switch (variant) {
     case CTAVariant.PRO_PINNED_CONVERSATION_LIMIT:
@@ -167,16 +179,32 @@ function getImage(variant: CTAVariant): ReactNode {
     case CTAVariant.DONATE_GENERIC:
       return <StyledCTAImage src="images/cta/donate.webp" />;
 
+    case CTAVariant.DONATE_APPEAL:
+      return <StyledCTAImage src="images/cta/donate-appeal.webp" $withSmallGradient={true} />;
+
     default:
       assertUnreachable(variant, 'getImage');
       throw new Error('unreachable');
   }
 }
 
+const StyledDonateAppealTitleContainer = styled(Localizer)`
+  text-align: center;
+  margin-inline: var(--margins-xs);
+`;
+
+function DonateAppealTitle() {
+  return <StyledDonateAppealTitleContainer token="ongoingAppeal" />;
+}
+
 function getTitle(variant: CTAVariantExcludingProCTAs) {
   switch (variant) {
     case CTAVariant.DONATE_GENERIC:
       return <Localizer token="donateSessionHelp" />;
+
+    case CTAVariant.DONATE_APPEAL:
+      return <DonateAppealTitle />;
+
     default:
       assertUnreachable(variant, 'CtaTitle');
       throw new Error('unreachable');
@@ -196,6 +224,9 @@ function getDescription(variant: CTAVariantExcludingProCTAs) {
   switch (variant) {
     case CTAVariant.DONATE_GENERIC:
       return <Localizer token="donateSessionDescription" />;
+
+    case CTAVariant.DONATE_APPEAL:
+      return <Localizer token="ongoingAppealDescription" />;
 
     default:
       assertUnreachable(variant, 'CtaTitle');
@@ -240,8 +271,15 @@ function Buttons({
 }) {
   const dispatch = getAppDispatch();
 
+  const hasActionButton = isVariantWithActionButton(variant);
+  const hasCloseButton = isVariantWithCloseButton(variant);
+
+  const hasTwoButtons = hasActionButton && hasCloseButton;
+  const width = hasTwoButtons ? proButtonProps.style.width : '50%';
+  const baseStyle = useMemo(() => ({ ...proButtonProps.style, width }), [width]);
+
   const actionButton = useMemo(() => {
-    if (!isVariantWithActionButton(variant)) {
+    if (!hasActionButton) {
       return null;
     }
 
@@ -250,7 +288,7 @@ function Buttons({
         <SessionButtonShiny
           {...proButtonProps}
           shinyContainerStyle={{
-            width: '100%',
+            width: baseStyle.width,
           }}
           onClick={() => {
             void registerCtaInteraction(variant, CTAInteraction.ACTION);
@@ -260,6 +298,25 @@ function Buttons({
           dataTestId="cta-confirm-button"
         >
           <Localizer token="donate" />
+        </SessionButtonShiny>
+      );
+    }
+
+    if (variant === CTAVariant.DONATE_APPEAL) {
+      return (
+        <SessionButtonShiny
+          {...proButtonProps}
+          shinyContainerStyle={{
+            width: baseStyle.width,
+          }}
+          onClick={() => {
+            void registerCtaInteraction(variant, CTAInteraction.ACTION);
+            openUrlNoDialog(APP_URL.DONATE);
+            onClose();
+          }}
+          dataTestId="cta-confirm-button"
+        >
+          <Localizer token="readMoreCapital" />
         </SessionButtonShiny>
       );
     }
@@ -289,6 +346,7 @@ function Buttons({
     return (
       <SessionButtonShiny
         {...proButtonProps}
+        style={baseStyle}
         shinyContainerStyle={{
           width: '100%',
         }}
@@ -305,18 +363,23 @@ function Buttons({
     );
   }, [
     variant,
+    hasActionButton,
+    baseStyle,
     dispatch,
     onClose,
     actionButtonNextModalAfterCloseCallback,
     afterActionButtonCallback,
   ]);
 
-  const closeButtonToken: MergedLocalizerTokens = useMemo(() => {
+  const closeButtonToken: MergedLocalizerTokens | null = useMemo(() => {
+    if (!hasCloseButton) {
+      return null;
+    }
     if (variant === CTAVariant.DONATE_GENERIC) {
       return 'maybeLater';
     }
     return actionButton && variant !== CTAVariant.PRO_EXPIRING_SOON ? 'cancel' : 'close';
-  }, [variant, actionButton]);
+  }, [variant, hasCloseButton, actionButton]);
 
   return (
     <ModalActionsContainer
@@ -326,7 +389,7 @@ function Buttons({
         display: 'grid',
         alignItems: 'center',
         justifyItems: 'center',
-        gridTemplateColumns: actionButton ? '1fr 1fr' : '1fr',
+        gridTemplateColumns: hasTwoButtons ? '1fr 1fr' : '1fr',
         columnGap: 'var(--margins-sm)',
         paddingInline: 'var(--margins-md)',
         marginBottom: 'var(--margins-md)',
@@ -334,15 +397,17 @@ function Buttons({
       }}
     >
       {actionButton}
-      <SessionButton
-        {...proButtonProps}
-        buttonColor={SessionButtonColor.Tertiary}
-        onClick={onClose}
-        dataTestId="cta-cancel-button"
-        style={!actionButton ? { ...proButtonProps.style, width: '50%' } : proButtonProps.style}
-      >
-        <Localizer token={closeButtonToken} />
-      </SessionButton>
+      {closeButtonToken ? (
+        <SessionButton
+          {...proButtonProps}
+          style={baseStyle}
+          buttonColor={SessionButtonColor.Tertiary}
+          onClick={onClose}
+          dataTestId="cta-cancel-button"
+        >
+          <Localizer token={closeButtonToken} />
+        </SessionButton>
+      ) : null}
     </ModalActionsContainer>
   );
 }
@@ -365,10 +430,14 @@ export function SessionCTA(props: SessionCTAState) {
     return null;
   }
 
+  const clickOutsideDeactivates = isVariantWhichClosesOnOutsideClick(variant);
+
   return (
     <SessionWrapperModal
       modalId="sessionProInfoModal"
       onClose={onClose}
+      clickOutsideDeactivates={clickOutsideDeactivates}
+      showFloatingCloseButton={!clickOutsideDeactivates}
       shouldOverflow={true}
       $contentMinWidth={WrapperModalWidth.normal}
       $contentMaxWidth={WrapperModalWidth.normal}
@@ -427,11 +496,63 @@ export const useShowSessionCTACbWithVariant = () => {
   };
 };
 
+/**
+ * Whether a Pro status has been confirmed in this run — a completed fetch, or the mocked equivalent.
+ *
+ * Per-run rather than persisted: a stored status says what the backend last reported, not what it
+ * reports now, and the expiry CTAs are irreversible once shown. A launch whose status fetch is skipped
+ * or fails has confirmed nothing, however recently a previous launch did.
+ *
+ * Lives here rather than in the Pro duck because the duck already depends on this module, and the
+ * dependency has to run one way.
+ */
+let proStatusConfirmedThisRun = false;
+
+/**
+ * Record that a Pro status has been confirmed. Must be called before anything that can display a CTA
+ * derived from it, since the guard below reads this at the moment of display.
+ */
+export function markProStatusConfirmedThisRun() {
+  proStatusConfirmedThisRun = true;
+}
+
+/**
+ * Whether a Pro settings screen is open.
+ *
+ * These CTAs are raised by a DATA event — the first confirmed status of the run — so unlike a CTA raised
+ * from a view they can land wherever the user happens to be, including on the one screen that already
+ * states the plan and offers the same action. Raising it there talks over a better answer, so it waits;
+ * the mark is not cleared, and the next trigger shows it somewhere it adds something.
+ */
+function aProSettingsScreenIsOpen(): boolean {
+  const page = window.inboxStore?.getState().modals.userSettingsModal?.userSettingsPage;
+
+  return page === 'pro' || page === 'proNonOriginating';
+}
+
+/**
+ * Whether the donate appeal is shown automatically at app start. Setting `enabled` back to `true`
+ * restores the previous behaviour.
+ */
+export const automaticDonationCTA = { enabled: false };
+
 export async function handleTriggeredCTAs(dispatch: Dispatch<any>, fromAppStart: boolean) {
+  // The Pro CTAs must never fire off an unconfirmed status: the flags are persisted, so a previous run's
+  // "expired" verdict outlives the entitlement it described, and showing it after an out-of-band renewal
+  // is the false-expired case this guard prevents. Every caller needs it — a status confirmed this
+  // session is not implied by having reached any particular entry point.
+  //
+  // `fromAppStart` is still needed below, where it *enables* the donate CTA rather than suppressing a
+  // Pro one. Those are different questions and must not be collapsed into one flag.
   const proAvailable = getFeatureFlag('proAvailable');
 
   if (Storage.get(SettingsKey.proExpiringSoonCTA)) {
-    if (!proAvailable) {
+    // An expiry CTA states something about the account, and showing it clears the mark, so it cannot be
+    // taken back. It therefore waits for a status confirmed in this run rather than for a moment that is
+    // merely past startup: a launch that skips or fails the status fetch knows nothing newer than the
+    // stored mark, and any later trigger — a conversation change, opening settings — would otherwise
+    // display it off that.
+    if (!proAvailable || !proStatusConfirmedThisRun || aProSettingsScreenIsOpen()) {
       return;
     }
     dispatch(
@@ -441,7 +562,7 @@ export async function handleTriggeredCTAs(dispatch: Dispatch<any>, fromAppStart:
     );
     await Storage.put(SettingsKey.proExpiringSoonCTA, false);
   } else if (Storage.get(SettingsKey.proExpiredCTA)) {
-    if (!proAvailable) {
+    if (!proAvailable || !proStatusConfirmedThisRun || aProSettingsScreenIsOpen()) {
       return;
     }
     dispatch(
@@ -451,6 +572,9 @@ export async function handleTriggeredCTAs(dispatch: Dispatch<any>, fromAppStart:
     );
     await Storage.put(SettingsKey.proExpiredCTA, false);
   } else {
+    if (!automaticDonationCTA.enabled) {
+      return;
+    }
     if (!fromAppStart) {
       // we only want to show the DonateCTA when the app starts, if needed
       return;
@@ -458,14 +582,15 @@ export async function handleTriggeredCTAs(dispatch: Dispatch<any>, fromAppStart:
     const dbCreationTimestampMs = await Data.getDBCreationTimestampMs();
     if (dbCreationTimestampMs && dbCreationTimestampMs + 7 * DURATION.DAYS < Date.now()) {
       const donateUrlInteractions = getUrlInteractionsForUrl(APP_URL.DONATE);
-      if (
-        !donateUrlInteractions.includes(URLInteraction.COPY) &&
-        !donateUrlInteractions.includes(URLInteraction.OPEN) &&
-        !donateCTAShown
-      ) {
-        const donateCtaInteractions = getCtaInteractionsForCta(CTAVariant.DONATE_GENERIC);
+      const interactedWithUrl =
+        donateUrlInteractions.includes(URLInteraction.COPY) ||
+        donateUrlInteractions.includes(URLInteraction.OPEN);
+
+      const donateCtaInteractions = getCtaInteractionsForCta(CTAVariant.DONATE_APPEAL);
+      // NOTE: if the appeal cta has never been shown we need to show it regardless of url interaction
+      if ((!interactedWithUrl || !donateCtaInteractions?.open) && !donateCTAShown) {
         if (!donateCtaInteractions?.open || donateCtaInteractions.open < 4) {
-          dispatch(updateSessionCTA({ variant: CTAVariant.DONATE_GENERIC }));
+          dispatch(updateSessionCTA({ variant: CTAVariant.DONATE_APPEAL }));
           donateCTAShown = true;
         }
       }

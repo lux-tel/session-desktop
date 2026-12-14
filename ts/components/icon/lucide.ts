@@ -27,10 +27,13 @@ export enum LUCIDE_ICONS_UNICODE {
   GLOBE = '',
   HEART = '',
   IMAGE = '',
+  IMAGE_PLAY = '',
   INFO = '',
   LINK = '',
   LOCK_KEYHOLE = '',
   LOG_OUT = '',
+  MAIL = '',
+  MAIL_OPEN = '',
   MAXIMIZE = '',
   MESSAGE_SQUARE = '',
   MESSAGE_SQUARE_WARNING = '',
@@ -38,6 +41,7 @@ export enum LUCIDE_ICONS_UNICODE {
   MOON = '',
   OCTAGON_X = '',
   PAINTBRUSH_VERTICAL = '',
+  PANEL_LEFT_OPEN = '',
   PAUSE = '',
   PENCIL = '',
   PHONE = '',
@@ -58,6 +62,7 @@ export enum LUCIDE_ICONS_UNICODE {
   SEARCH = '',
   SETTINGS = '',
   SMARTPHONE = '',
+  SMILE = '',
   SMILE_PLUS = '',
   SQUARE = '',
   SQUARE_CODE = '',
@@ -114,15 +119,19 @@ export function isIconToMirrorRtl(unicode: LUCIDE_ICONS_UNICODE) {
     case LUCIDE_ICONS_UNICODE.GLOBE:
     case LUCIDE_ICONS_UNICODE.HEART:
     case LUCIDE_ICONS_UNICODE.IMAGE:
+    case LUCIDE_ICONS_UNICODE.IMAGE_PLAY:
     case LUCIDE_ICONS_UNICODE.INFO:
     case LUCIDE_ICONS_UNICODE.LINK:
     case LUCIDE_ICONS_UNICODE.LOCK_KEYHOLE:
     case LUCIDE_ICONS_UNICODE.LOG_OUT:
+    case LUCIDE_ICONS_UNICODE.MAIL:
+    case LUCIDE_ICONS_UNICODE.MAIL_OPEN:
     case LUCIDE_ICONS_UNICODE.MAXIMIZE:
     case LUCIDE_ICONS_UNICODE.MIC:
     case LUCIDE_ICONS_UNICODE.MOON:
     case LUCIDE_ICONS_UNICODE.OCTAGON_X:
     case LUCIDE_ICONS_UNICODE.PAINTBRUSH_VERTICAL:
+    case LUCIDE_ICONS_UNICODE.PANEL_LEFT_OPEN:
     case LUCIDE_ICONS_UNICODE.PAUSE:
     case LUCIDE_ICONS_UNICODE.PHONE:
     case LUCIDE_ICONS_UNICODE.PHONE_CALL:
@@ -141,6 +150,7 @@ export function isIconToMirrorRtl(unicode: LUCIDE_ICONS_UNICODE) {
     case LUCIDE_ICONS_UNICODE.SEARCH:
     case LUCIDE_ICONS_UNICODE.SETTINGS:
     case LUCIDE_ICONS_UNICODE.SMARTPHONE:
+    case LUCIDE_ICONS_UNICODE.SMILE:
     case LUCIDE_ICONS_UNICODE.SMILE_PLUS:
     case LUCIDE_ICONS_UNICODE.SQUARE:
     case LUCIDE_ICONS_UNICODE.SQUARE_CODE:
@@ -162,4 +172,10 @@ export function isIconToMirrorRtl(unicode: LUCIDE_ICONS_UNICODE) {
       assertUnreachable(unicode, 'isIconToMirrorRtl: unknown case');
       throw new Error('isIconToMirrorRtl: unknown case'); // just to make the compiler happy
   }
+}
+
+const lucideIconValues: Set<string> = new Set(Object.values(LUCIDE_ICONS_UNICODE));
+
+export function isLucideIcon(unicode: string): unicode is LUCIDE_ICONS_UNICODE {
+  return lucideIconValues.has(unicode);
 }

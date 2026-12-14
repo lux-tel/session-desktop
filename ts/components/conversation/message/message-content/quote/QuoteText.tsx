@@ -10,6 +10,8 @@ import { GoogleChrome } from '../../../../../util';
 import { MessageBody } from '../MessageBody';
 import { QuoteProps } from './Quote';
 import { tr } from '../../../../../localization/localeTools';
+import { MessageDeletedType } from '../../../../../models/messageType';
+import { collapseString } from '../../../../../shared/string_utils';
 
 const StyledQuoteText = styled.div<{ $isIncoming: boolean }>`
   display: -webkit-box;
@@ -28,22 +30,27 @@ const StyledQuoteText = styled.div<{ $isIncoming: boolean }>`
 
   color: ${props =>
     props.$isIncoming
-      ? 'var(--message-bubbles-received-text-color)'
-      : 'var(--message-bubbles-sent-text-color)'};
+      ? 'var(--message-bubble-incoming-text-color)'
+      : 'var(--message-bubble-outgoing-text-color)'};
   a {
     color: ${props =>
       props.$isIncoming
         ? 'var(--color-received-message-text)'
-        : 'var(--message-bubbles-sent-text-color)'};
+        : 'var(--message-bubble-outgoing-text-color)'};
   }
 `;
 
 function getTypeLabel({
   contentType,
   isVoiceMessage,
+  fileName,
 }: {
   contentType: MIME.MIMEType;
   isVoiceMessage: boolean;
+  /**
+   * The name of the file, if any. Only used for documents
+   */
+  fileName?: string;
 }): string | undefined {
   if (GoogleChrome.isVideoTypeSupported(contentType)) {
     return tr('video');
@@ -57,30 +64,56 @@ function getTypeLabel({
   if (MIME.isAudio(contentType)) {
     return tr('audio');
   }
-  return tr('document');
+  if (!fileName) {
+    return tr('document');
+  }
+  return getShortenedFilename(fileName);
+}
+
+export function getShortenedFilename(fileName: string) {
+  if (!fileName) {
+    return '';
+  }
+  const charsAround = 15;
+
+  return collapseString(fileName, charsAround, charsAround, true);
 }
 
 export const QuoteText = (
-  props: Pick<QuoteProps, 'text' | 'attachment' | 'isIncoming' | 'referencedMessageNotFound'>
+  props: Pick<
+    QuoteProps,
+    'text' | 'attachment' | 'isIncoming' | 'referencedMessageNotFound' | 'isDeleted'
+  >
 ) => {
-  const { text, attachment, isIncoming, referencedMessageNotFound } = props;
+  const { text, attachment, isIncoming, referencedMessageNotFound, isDeleted } = props;
 
   const isGroup = useSelectedIsGroupOrCommunity();
   const isPublic = useSelectedIsPublic();
 
   if (!referencedMessageNotFound && attachment && !isEmpty(attachment)) {
-    const { contentType, isVoiceMessage } = attachment;
+    const { contentType, isVoiceMessage, fileName } = attachment;
 
-    const typeLabel = getTypeLabel({ contentType, isVoiceMessage });
+    const typeLabel = getTypeLabel({ contentType, fileName, isVoiceMessage });
     if (typeLabel && !text) {
-      return <div>{typeLabel}</div>;
+      return <div style={{ WebkitLineClamp: 1 }}>{typeLabel}</div>;
     }
   }
 
+  const firstLine = text?.split('\n')[0];
+  const firstLineWithMore =
+    firstLine && firstLine.length !== text?.length ? `${firstLine}…` : firstLine;
+
+  const textOrFallbacks =
+    isDeleted === MessageDeletedType.deletedGlobally
+      ? tr('deleteMessageDeletedGlobally')
+      : isDeleted === MessageDeletedType.deletedLocally
+        ? tr('deleteMessageDeletedLocally')
+        : firstLineWithMore || tr('messageErrorOriginal');
+
   return (
-    <StyledQuoteText $isIncoming={isIncoming} dir="auto">
+    <StyledQuoteText $isIncoming={isIncoming} dir="auto" data-testid="quote-text">
       <MessageBody
-        text={text || tr('messageErrorOriginal')}
+        text={textOrFallbacks}
         disableRichContent={true}
         disableJumbomoji={true}
         isGroup={isGroup}

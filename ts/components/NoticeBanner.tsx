@@ -1,8 +1,9 @@
 import { SessionDataTestId } from 'react';
 import styled from 'styled-components';
 import { Flex } from './basic/Flex';
+import { LUCIDE_ICONS_UNICODE } from './icon/lucide';
 import { SessionLucideIconButton } from './icon/SessionIconButton';
-import type { WithLucideUnicode } from './icon/lucide';
+import { tr } from '../localization';
 
 const StyledNoticeBanner = styled(Flex)<{ isClickable: boolean }>`
   background-color: var(--primary-color);
@@ -11,6 +12,7 @@ const StyledNoticeBanner = styled(Flex)<{ isClickable: boolean }>`
   padding: var(--margins-xs) var(--margins-sm);
   text-align: center;
   flex-shrink: 0;
+  position: relative;
   cursor: ${props => (props.isClickable ? 'pointer' : 'default')};
 
   .session-icon-button {
@@ -19,18 +21,35 @@ const StyledNoticeBanner = styled(Flex)<{ isClickable: boolean }>`
   }
 `;
 
-const StyledText = styled.span`
+const StyledBannerText = styled.div`
   margin-right: var(--margins-sm);
+  font-family: var(--font-default);
 `;
 
-type NoticeBannerProps = Partial<WithLucideUnicode> & {
+type NoticeBannerProps = {
   text: string;
   onBannerClick?: () => void;
   dataTestId: SessionDataTestId;
+  unicode?: LUCIDE_ICONS_UNICODE;
+  onDismiss?: () => void;
+  dismissDataTestId?: SessionDataTestId;
 };
 
+const StyledDismissContainer = styled.div`
+  position: absolute;
+  inset-inline-end: var(--margins-sm);
+  top: 50%;
+  transform: translateY(-50%);
+`;
+
+const StyledIconContainer = styled.span`
+  font-family: var(--font-icon);
+  vertical-align: bottom;
+  margin-inline-start: var(--margins-xs);
+`;
+
 export const NoticeBanner = (props: NoticeBannerProps) => {
-  const { text, onBannerClick, unicode, dataTestId } = props;
+  const { text, onBannerClick, dataTestId, onDismiss, dismissDataTestId } = props;
 
   return (
     <StyledNoticeBanner
@@ -48,9 +67,21 @@ export const NoticeBanner = (props: NoticeBannerProps) => {
         onBannerClick();
       }}
     >
-      <StyledText>{text}</StyledText>
-      {unicode ? (
-        <SessionLucideIconButton unicode={unicode} iconColor="inherit" iconSize="small" />
+      <StyledBannerText style={onDismiss ? { paddingInline: 'var(--margins-lg)' } : undefined}>
+        {text}
+        {props.unicode ? <StyledIconContainer>{props.unicode}</StyledIconContainer> : null}
+      </StyledBannerText>
+      {onDismiss ? (
+        <StyledDismissContainer>
+          <SessionLucideIconButton
+            unicode={LUCIDE_ICONS_UNICODE.X}
+            iconSize="small"
+            iconColor="var(--black-color)"
+            ariaLabel={tr('close')}
+            dataTestId={dismissDataTestId}
+            onClick={onDismiss}
+          />
+        </StyledDismissContainer>
       ) : null}
     </StyledNoticeBanner>
   );

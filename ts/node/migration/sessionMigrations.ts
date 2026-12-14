@@ -18,12 +18,15 @@ import {
   ITEMS_TABLE,
   LAST_HASHES_TABLE,
   MESSAGES_TABLE,
+  MessageColumns,
   NODES_FOR_PUBKEY_TABLE,
   OPEN_GROUP_ROOMS_V2_TABLE,
   SEEN_MESSAGE_TABLE,
   dropFtsAndTriggers,
   objectToJSON,
   rebuildFtsTable,
+  rebuildFtsTableReferencingMessages,
+  toSqliteBoolean,
 } from '../database_utility';
 
 import { SettingsKey, SNODE_POOL_ITEM_ID } from '../../data/settings-key';
@@ -36,6 +39,13 @@ import {
   hasDebugEnvVariable,
 } from './utils';
 import { CONVERSATION_PRIORITIES } from '../../models/types';
+import { MessageDeletedType } from '../../models/messageType';
+import { CTAVariant } from '../../components/dialog/cta/types';
+import {
+  UNSUPPORTED_MESSAGE_ROW_OVERHEAD_BYTES,
+  UNSUPPORTED_MESSAGE_STATS_TABLE,
+  UNSUPPORTED_MESSAGE_TABLE,
+} from '../../session/unsupported_messages/types';
 
 // eslint:disable: quotemark one-variable-per-declaration no-unused-expression
 
@@ -123,6 +133,12 @@ const LOKI_SCHEMA_VERSIONS: Array<(currentVersion: number, db: Database) => void
     updateToSessionSchemaVersion50,
     updateToSessionSchemaVersion51,
     updateToSessionSchemaVersion52,
+    updateToSessionSchemaVersion53,
+    updateToSessionSchemaVersion54,
+    updateToSessionSchemaVersion55,
+    updateToSessionSchemaVersion56,
+    updateToSessionSchemaVersion57,
+    updateToSessionSchemaVersion58,
   ];
 
 function updateToSessionSchemaVersion1(currentVersion: number, db: Database) {
@@ -1641,7 +1657,6 @@ function updateToSessionSchemaVersion34(currentVersion: number, db: Database) {
   console.log(`updateToSessionSchemaVersion${targetVersion}: starting...`);
   db.transaction(() => {
     try {
-      // #region v34 Disappearing Messages Database Model Changes
       // Conversation changes
       db.prepare(
         `ALTER TABLE ${CONVERSATIONS_TABLE} ADD COLUMN expirationMode TEXT DEFAULT "off";`
@@ -1654,8 +1669,6 @@ function updateToSessionSchemaVersion34(currentVersion: number, db: Database) {
       db.prepare(`ALTER TABLE ${MESSAGES_TABLE} ADD COLUMN flags INTEGER;`).run();
       db.prepare(`UPDATE ${MESSAGES_TABLE} SET flags = json_extract(json, '$.flags');`);
 
-      // #endregion
-
       const loggedInUser = getLoggedInUserConvoDuringMigration(db);
 
       if (!loggedInUser || !loggedInUser.ourKeys) {
@@ -1664,7 +1677,6 @@ function updateToSessionSchemaVersion34(currentVersion: number, db: Database) {
 
       const { privateEd25519, publicKeyHex } = loggedInUser.ourKeys;
 
-      // #region v34 Disappearing Messages Note to Self
       const noteToSelfInfo = db
         .prepare(
           `UPDATE ${CONVERSATIONS_TABLE} SET
@@ -1713,9 +1725,6 @@ function updateToSessionSchemaVersion34(currentVersion: number, db: Database) {
         }
       }
 
-      // #endregion
-
-      // #region v34 Disappearing Messages Private Conversations
       const privateConversationsInfo = db
         .prepare(
           `UPDATE ${CONVERSATIONS_TABLE} SET
@@ -1789,9 +1798,6 @@ function updateToSessionSchemaVersion34(currentVersion: number, db: Database) {
         }
       }
 
-      // #endregion
-
-      // #region v34 Disappearing Messages Groups
       const groupConversationsInfo = db
         .prepare(
           `UPDATE ${CONVERSATIONS_TABLE} SET
@@ -1862,8 +1868,6 @@ function updateToSessionSchemaVersion34(currentVersion: number, db: Database) {
           }
         }
       }
-
-      // #endregion
     } catch (e) {
       console.error(
         `Failed to migrate to disappearing messages v2. Might just not have a logged in user yet? `,
@@ -2272,6 +2276,293 @@ async function updateToSessionSchemaVersion52(currentVersion: number, db: Databa
       json = json_remove(json, '$.schemaVersion', '$.recipients', '$.decrypted_at', '$.sourceDevice')
     `);
 
+    writeSessionSchemaVersion(targetVersion, db);
+  })();
+
+  console.log(`updateToSessionSchemaVersion${targetVersion}: success!`);
+}
+
+async function updateToSessionSchemaVersion53(currentVersion: number, db: Database) {
+  const targetVersion = 53;
+  if (currentVersion >= targetVersion) {
+    return;
+  }
+  console.log(`updateToSessionSchemaVersion${targetVersion}: starting...`);
+
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE ${MESSAGES_TABLE}
+      ADD COLUMN ${MessageColumns.coalesceSentAndReceivedAt} INTEGER;
+    `);
+    db.exec(`
+      ALTER TABLE ${MESSAGES_TABLE}
+      ADD COLUMN ${MessageColumns.mentionsUs} BOOLEAN;
+    `);
+
+    dropFtsAndTriggers(db);
+    // rebuild the fts table, this time with the referencing messages table logic
+    rebuildFtsTableReferencingMessages(db);
+
+    // Populate existing rows
+    db.exec(`
+      UPDATE ${MESSAGES_TABLE}
+      SET ${MessageColumns.coalesceSentAndReceivedAt} = COALESCE(serverTimestamp, sent_at, received_at);
+    `);
+
+    // create trigger on update of messages to MessageColumns.coalesceSentAndReceivedAt
+    db.exec(`
+  -- Insert trigger
+  CREATE TRIGGER messages_insert_sort_timestamp
+  AFTER INSERT ON ${MESSAGES_TABLE}
+  BEGIN
+    UPDATE ${MESSAGES_TABLE}
+    SET ${MessageColumns.coalesceSentAndReceivedAt} = COALESCE(NEW.serverTimestamp, NEW.sent_at, NEW.received_at)
+    WHERE rowid = NEW.rowid;
+  END;
+
+  -- Update trigger
+  CREATE TRIGGER messages_update_sort_timestamp
+  AFTER UPDATE OF serverTimestamp, sent_at, received_at ON ${MESSAGES_TABLE}
+  BEGIN
+    UPDATE ${MESSAGES_TABLE}
+    SET ${MessageColumns.coalesceSentAndReceivedAt} = COALESCE(NEW.serverTimestamp, NEW.sent_at, NEW.received_at)
+    WHERE rowid = NEW.rowid;
+  END;
+`);
+
+    db.exec(
+      `CREATE INDEX sort_timestamp_full_index ON ${MESSAGES_TABLE}(${MessageColumns.coalesceSentAndReceivedAt} DESC);`
+    );
+
+    // also create indexes on the coalesce columns with convo id
+    db.exec(
+      `CREATE INDEX sort_timestamp_full_conversation_index ON ${MESSAGES_TABLE}(conversationId, ${MessageColumns.coalesceSentAndReceivedAt} DESC);`
+    );
+
+    // Also, use this migration to create a few indexes on what is called as part of `fetchConvoMemoryDetails`
+    // this one is for what is used in `getLastMessageReadInConversation`
+    db.exec(`
+    CREATE INDEX messages_conversation_unread_sort
+    ON ${MESSAGES_TABLE}(conversationId, unread, ${MessageColumns.coalesceSentAndReceivedAt} DESC) WHERE unread=${toSqliteBoolean(true)};
+  `);
+
+    db.exec(`
+    CREATE INDEX messages_conversation_read_sort
+    ON ${MESSAGES_TABLE}(conversationId, unread, ${MessageColumns.coalesceSentAndReceivedAt} DESC) WHERE unread=${toSqliteBoolean(false)};
+  `);
+
+    // this one is for what is used in `getUnreadCountByConversation`
+    db.exec(`
+    CREATE INDEX messages_conversation_unread
+    ON ${MESSAGES_TABLE}(conversationId, unread);
+  `);
+
+    // Create indexes for searching expired/expiring messages
+    db.exec(`CREATE INDEX messages_expiring_index ON ${MESSAGES_TABLE} (expires_at);`);
+    db.exec(
+      `CREATE INDEX messages_expiring_timer_outgoing_index ON ${MESSAGES_TABLE} (expires_at, expireTimer, type);`
+    );
+
+    // Create an index on the mentionsUs column with unread & conversationId. Needed for `getFirstUnreadMessageWithMention`
+    db.exec(
+      `CREATE INDEX messages_mentionsUs_index ON ${MESSAGES_TABLE} (conversationId, unread, ${MessageColumns.mentionsUs}, ${MessageColumns.coalesceSentAndReceivedAt});`
+    );
+
+    // Create an index on the the messageId & hasAttachments. Needed for `removeKnownAttachments`
+    db.exec(
+      `CREATE INDEX messages_id_hasAttachments_index ON ${MESSAGES_TABLE} (id, hasAttachments) WHERE hasAttachments = ${toSqliteBoolean(true)};`
+    );
+
+    writeSessionSchemaVersion(targetVersion, db);
+  })();
+
+  console.log(`updateToSessionSchemaVersion${targetVersion}: success!`);
+}
+
+async function updateToSessionSchemaVersion54(currentVersion: number, db: Database) {
+  const targetVersion = 54;
+  if (currentVersion >= targetVersion) {
+    return;
+  }
+  console.log(`updateToSessionSchemaVersion${targetVersion}: starting...`);
+
+  db.transaction(() => {
+    db.exec(`DROP INDEX IF EXISTS messages_isDeleted;`);
+
+    db.exec(`ALTER TABLE ${MESSAGES_TABLE} RENAME COLUMN isDeleted TO isDeleted_old;`);
+    db.exec(`ALTER TABLE ${MESSAGES_TABLE} ADD COLUMN isDeleted INTEGER;`);
+    db.exec(
+      `UPDATE ${MESSAGES_TABLE} SET isDeleted = CASE WHEN isDeleted_old = ${toSqliteBoolean(true)} THEN ${MessageDeletedType.deletedGlobally} ELSE NULL END;`
+    );
+    db.exec(`ALTER TABLE ${MESSAGES_TABLE} DROP COLUMN isDeleted_old;`);
+
+    db.exec(
+      `CREATE INDEX messages_isDeleted_conversationId ON ${MESSAGES_TABLE} (conversationId, isDeleted) WHERE isDeleted IS NOT NULL;`
+    );
+
+    writeSessionSchemaVersion(targetVersion, db);
+  })();
+
+  console.log(`updateToSessionSchemaVersion${targetVersion}: success!`);
+}
+
+async function removeDonateAppealCTAReadFlag(targetVersion: number, db: Database) {
+  console.log(`updateToSessionSchemaVersion${targetVersion}: starting...`);
+
+  db.transaction(() => {
+    const ctaInteractions = sqlNode.getItemById(SettingsKey.ctaInteractions, db)?.value ?? [];
+    console.log(
+      `updateToSessionSchemaVersion${targetVersion} ${SettingsKey.ctaInteractions} before: ${JSON.stringify(ctaInteractions)}`
+    );
+
+    const idx = ctaInteractions.findIndex((i: any) => i?.variant === CTAVariant.DONATE_APPEAL);
+    if (idx !== -1) {
+      ctaInteractions.splice(idx, 1);
+      console.log(
+        `updateToSessionSchemaVersion${targetVersion} removed ${CTAVariant.DONATE_APPEAL} from ${SettingsKey.ctaInteractions}`
+      );
+      sqlNode.createOrUpdateItem({ id: SettingsKey.ctaInteractions, value: ctaInteractions }, db);
+    }
+
+    console.log(
+      `updateToSessionSchemaVersion${targetVersion} ${SettingsKey.ctaInteractions} after: ${JSON.stringify(sqlNode.getItemById(SettingsKey.ctaInteractions, db)?.value ?? [])}`
+    );
+
+    writeSessionSchemaVersion(targetVersion, db);
+  })();
+
+  console.log(`updateToSessionSchemaVersion${targetVersion}: success!`);
+}
+
+async function updateToSessionSchemaVersion55(currentVersion: number, db: Database) {
+  const targetVersion = 55;
+  if (currentVersion >= targetVersion) {
+    return;
+  }
+  await removeDonateAppealCTAReadFlag(targetVersion, db);
+}
+
+// Note: updateToSessionSchemaVersion55 and updateToSessionSchemaVersion56 are the same,
+// but run at different times to make the donate appeal CTA show up again.
+async function updateToSessionSchemaVersion56(currentVersion: number, db: Database) {
+  const targetVersion = 56;
+  if (currentVersion >= targetVersion) {
+    return;
+  }
+  await removeDonateAppealCTAReadFlag(targetVersion, db);
+}
+
+async function updateToSessionSchemaVersion57(currentVersion: number, db: Database) {
+  const targetVersion = 57;
+  if (currentVersion >= targetVersion) {
+    return;
+  }
+  console.log(`updateToSessionSchemaVersion${targetVersion}: starting...`);
+
+  db.transaction(() => {
+    // Rename the pro-proof column proGenIndexHashB64 -> proRevocationTagB64 to match libsession's
+    // `revocation_tag`. v50 shipped the column as `proGenIndexHashB64`, so we rename it in place
+    // here rather than editing v50: existing installs already ran v50 and would otherwise keep the
+    // old column while the app reads the new name (SQLITE_ERROR: no such column). Guarded so it is
+    // idempotent for internal builds that already carry the new column.
+    const columns = db.pragma(`table_info('${CONVERSATIONS_TABLE}');`) as Array<{ name: string }>;
+    const hasOld = columns.some(c => c.name === 'proGenIndexHashB64');
+    const hasNew = columns.some(c => c.name === 'proRevocationTagB64');
+
+    if (hasOld && !hasNew) {
+      db.exec(
+        `ALTER TABLE ${CONVERSATIONS_TABLE} RENAME COLUMN proGenIndexHashB64 TO proRevocationTagB64;`
+      );
+    } else if (!hasOld && !hasNew) {
+      // Neither column present (shouldn't happen given v50) — add the new one so later code is safe.
+      db.exec(`ALTER TABLE ${CONVERSATIONS_TABLE} ADD COLUMN proRevocationTagB64 TEXT;`);
+    }
+    // else: the new column already exists — nothing to do.
+
+    writeSessionSchemaVersion(targetVersion, db);
+  })();
+
+  console.log(`updateToSessionSchemaVersion${targetVersion}: success!`);
+}
+
+/**
+ * The table and column names are shared with the other Session clients so a future import can read one
+ * shape from all of them.
+ *
+ * There is no foreign key to the messages table, so every path deleting messages has to remove the
+ * matching rows explicitly (see `removeUnsupportedMessagesForMessagesWhere`).
+ *
+ * `unsupported_message_stats` holds exactly one row, maintained by the triggers below. Anything that
+ * changes `data` or `kind` without going through those triggers (eg. dropping and recreating the
+ * table) leaves the totals wrong, and the limits then evict too much or too little.
+ */
+export function createUnsupportedMessageTableV58(db: Database) {
+  const t = UNSUPPORTED_MESSAGE_TABLE;
+  const stats = UNSUPPORTED_MESSAGE_STATS_TABLE;
+  const overhead = UNSUPPORTED_MESSAGE_ROW_OVERHEAD_BYTES;
+  db.exec(`
+    CREATE TABLE ${t}(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      swarm_public_key TEXT NOT NULL,
+      namespace INTEGER NOT NULL,
+      hash TEXT NOT NULL UNIQUE,
+      sender TEXT,
+      sent_timestamp_ms INTEGER,
+      server_timestamp_ms INTEGER NOT NULL,
+      server_expiry_ms INTEGER,
+      data BLOB NOT NULL,
+      placeholder_message_id INTEGER,
+      expires_at_ms INTEGER,
+      received_at_ms INTEGER NOT NULL,
+      last_attempt_version TEXT NOT NULL
+    );
+    CREATE INDEX index_${t}_on_placeholder_message_id ON ${t}(placeholder_message_id);
+    CREATE INDEX index_${t}_on_expires_at_ms ON ${t}(expires_at_ms);
+    CREATE INDEX unsupported_message_kind_id ON ${t}(kind, id);
+
+    CREATE TABLE ${stats}(
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      total_bytes INTEGER NOT NULL DEFAULT 0,
+      newer_format_count INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO ${stats} (id, total_bytes, newer_format_count) VALUES (1, 0, 0);
+
+    CREATE TRIGGER ${t}_stats_after_insert AFTER INSERT ON ${t}
+    BEGIN
+      UPDATE ${stats} SET
+        total_bytes = total_bytes + length(NEW.data) + ${overhead},
+        newer_format_count = newer_format_count + (NEW.kind = 'newerFormat')
+      WHERE id = 1;
+    END;
+
+    CREATE TRIGGER ${t}_stats_after_delete AFTER DELETE ON ${t}
+    BEGIN
+      UPDATE ${stats} SET
+        total_bytes = total_bytes - length(OLD.data) - ${overhead},
+        newer_format_count = newer_format_count - (OLD.kind = 'newerFormat')
+      WHERE id = 1;
+    END;
+
+    CREATE TRIGGER ${t}_stats_after_update AFTER UPDATE OF data, kind ON ${t}
+    BEGIN
+      UPDATE ${stats} SET
+        total_bytes = total_bytes - length(OLD.data) + length(NEW.data),
+        newer_format_count = newer_format_count - (OLD.kind = 'newerFormat') + (NEW.kind = 'newerFormat')
+      WHERE id = 1;
+    END;
+  `);
+}
+
+async function updateToSessionSchemaVersion58(currentVersion: number, db: Database) {
+  const targetVersion = 58;
+  if (currentVersion >= targetVersion) {
+    return;
+  }
+  console.log(`updateToSessionSchemaVersion${targetVersion}: starting...`);
+
+  db.transaction(() => {
+    createUnsupportedMessageTableV58(db);
     writeSessionSchemaVersion(targetVersion, db);
   })();
 

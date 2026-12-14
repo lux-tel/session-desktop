@@ -97,7 +97,8 @@ declare module 'react' {
     | 'auto-update'
     | 'auto-dark-mode'
     | 'hide-menu-bar'
-    | 'pro-badge-visible';
+    | 'pro-badge-visible'
+    | 'enable-giphy-integration';
 
   type SettingsRadio =
     | `set-notifications-${'message' | 'name' | 'count'}`
@@ -133,12 +134,34 @@ declare module 'react' {
     | 'preferences'
     | 'donate';
 
+  type ProSettingsSections = 'stats' | 'manage' | 'features';
+  /**
+   * The refund route the non-originating page offered. Its hero copy is the same string in all
+   * three, so the info block is the only thing that says which route the app chose.
+   */
+  type ProRefundRoutes = 'store-policies' | 'platform-account' | 'session-support';
+
   type ProFeatureItems =
     | 'longer-messages'
     | 'more-pins'
     | 'animated-display-picture'
     | 'badges'
     | 'loads-more';
+
+  /**
+   * The subset of `ProFeatureItems` a single message can carry, as listed on its message-info panel.
+   *
+   * Derived rather than restated so the two surfaces cannot drift into naming the same feature
+   * differently, and so a feature that stops being per-message fails to compile here.
+   *
+   * These exact strings are a cross-platform contract: Android defines them in its
+   * `content-descriptions` module and iOS in `SessionProUI.AccessibilityIdentifier`, so one Appium
+   * locator serves all three clients.
+   */
+  type ProMessageFeatureItems = Extract<
+    ProFeatureItems,
+    'longer-messages' | 'badges' | 'animated-display-picture'
+  >;
 
   type MenuItems = 'block' | 'delete' | 'accept';
 
@@ -178,6 +201,7 @@ declare module 'react' {
     | 'attachments'
     | 'set-nickname-remove'
     | 'emoji'
+    | 'gif'
     | 'remove-password-settings'
     | 'change-password-settings'
     | 'leave-group'
@@ -211,21 +235,32 @@ declare module 'react' {
     | 'pro-open-platform-website'
     | 'pro-backend-error-retry'
     | 'pro-backend-error-support'
+    | 'pro-refund-return'
     | `${ConfirmButtons}-confirm`
     | `${CancelButtons}-cancel`
     | `clear-${ClearButtons}`
-    | `${SetButton}-set`;
+    | `${SetButton}-set`
+    | `reaction-emoji-panel`;
 
   type InputLabels =
     | 'device_and_network'
     | 'device_only'
-    | 'deleteForEveryone'
-    | 'deleteJustForMe'
+    | 'deleteMessageEveryone'
+    | 'deleteMessageDevicesAll'
+    | 'deleteMessageDeviceOnly'
     | 'enterForSend'
     | 'enterForNewLine'
     | 'message'
     | 'name'
     | 'count';
+
+  type ConversationItemFlagsIds =
+    | 'conversation-item-muted'
+    | 'conversation-item-pinned'
+    | 'conversation-item-mentions-only'
+    | 'conversation-item-forced-unread'
+    | 'conversation-item-unread-count'
+    | 'conversation-item-mentioned-us';
 
   type SessionDataTestId =
     | 'group-member-status-text'
@@ -237,6 +272,7 @@ declare module 'react' {
     | 'chooser-new-group'
     | 'message-request-banner'
     | 'leftpane-section-container'
+    | 'show-conversation-list'
     | 'open-url'
     | 'recovery-password-seed-modal'
     | 'password-input-reconfirm'
@@ -244,6 +280,7 @@ declare module 'react' {
     | 'image-upload-click'
     | 'your-profile-name'
     | 'community-name'
+    | 'community-invitation-details'
     | 'group-name'
     | 'group-description'
     | 'preferred-display-name'
@@ -258,6 +295,7 @@ declare module 'react' {
     | 'messages-container'
     | 'decline-and-block-message-request'
     | 'session-dropdown'
+    | 'staged-attachments-container'
     | 'path-light-container'
     | 'end-call'
     | 'end-voice-message'
@@ -266,6 +304,9 @@ declare module 'react' {
     | 'invite-warning'
     | 'some-of-your-devices-outdated-conversation'
     | 'some-of-your-devices-outdated-inbox'
+    | 'unsupported-message'
+    | 'unsupported-message-banner'
+    | 'unsupported-message-banner-dismiss'
     | 'legacy-group-banner'
     | 'account-id'
     | 'modal-actions-container'
@@ -273,8 +314,14 @@ declare module 'react' {
     | `${Sections}-section`
     | `${SettingsToggles | SettingsInlineButtons | SettingsRadio | SettingsChevron | SettingsExternalLinkButtons | 'zoom-factor'}-settings-${'text' | 'sub-text' | 'toggle' | 'radio' | 'button' | 'chevron' | 'row'}`
 
+    // quote components
+    | `quote-${'icon-container' | 'container' | 'icon' | 'image' | 'text' | 'author'}`
+
     // Buttons
     | `${Buttons}-button`
+
+    // Conversation Item Flags
+    | ConversationItemFlagsIds
 
     // settings menu item types
     | `${MenuItems}-menu-item`
@@ -284,6 +331,23 @@ declare module 'react' {
 
     // Pro settings
     | `${ProFeatureItems}-pro-settings-menu-item`
+    | `pro-settings-${ProSettingsSections}-header`
+    | `pro-screen-refund-${ProRefundRoutes}`
+    // Both the "checking" and the "backend unavailable" messages render into this one slot.
+    | 'pro-settings-status-banner'
+    // The hero copy, which differs per status. Shared with the non-originating page, whose hero
+    // renders the same slot; a locator reads the text through the id to tell the states apart.
+    | 'pro-settings-description'
+
+    // The four "Your Pro Stats" cells. Named the same as Android and iOS
+    // (`content-descriptions` / `SessionProUI.AccessibilityIdentifier`) so one harness
+    // locator serves every client. Desktop puts the id on the label holding the count
+    // itself rather than on a container, because that is where the text is.
+    | 'pro-stats-longer-messages'
+    | 'pro-stats-pinned-conversations'
+    | 'pin-conversation-menu-item'
+    | 'pro-stats-badges-sent'
+    | 'pro-stats-groups-upgraded'
 
     // timer options
     | DisappearTimeOptionDataTestId
@@ -296,6 +360,9 @@ declare module 'react' {
 
     // generic readably message (not control message)
     | 'message-content'
+    | 'message-container'
+    | 'message-bubble'
+    | 'read-more-button'
 
     // control message types
     | 'message-request-response-message'
@@ -381,6 +448,16 @@ declare module 'react' {
     | 'contact-status'
     | 'version-warning'
     | 'reveal-recovery-phrase'
+    | 'secure-account-banner'
+    | 'secure-account-next'
+    | 'secure-account-previous'
+    | 'secure-account-close'
+    | 'secure-account-set-password'
+    | 'secure-account-skip-set-password'
+    | 'secure-account-skip-snooze'
+    | 'secure-account-step-recovery-password'
+    | 'secure-account-step-app-password'
+    | 'password-forget-warning'
     | 'confirm-nickname'
     | 'context-menu-item'
     | 'your-qr-code'
@@ -406,6 +483,7 @@ declare module 'react' {
     | 'mentions-container-row'
     | 'session-id-signup'
     | 'search-contacts-field'
+    | 'search-input'
     | 'three-dot-loading-animation'
     | 'new-session-conversation'
     | 'new-closed-group-name'
@@ -414,8 +492,10 @@ declare module 'react' {
     | 'conversation-options-avatar'
     | 'copy-sender-from-details'
     | 'copy-msg-from-details'
+    | 'msg-link-preview-title'
     | 'modal-heading'
     | 'modal-description'
+    | 'modal-warning'
     | 'error-message'
     | 'group-not-updated-30-days-banner'
     | 'delete-from-details'
@@ -429,6 +509,7 @@ declare module 'react' {
     | `${NotificationRadioButtons}`
     | `avatar-${Avatars}`
     | `pro-badge-${ProBadges}`
+    | `pro-message-feature-${ProMessageFeatureItems}`
     // empty msg view ids
     | 'empty-msg-view-account-created'
     | 'empty-msg-view-welcome'

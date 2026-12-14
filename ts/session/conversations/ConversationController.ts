@@ -18,11 +18,8 @@ import { PubKey } from '../types';
 import { ConfigDumpData } from '../../data/configDump/configDump';
 import { deleteAllMessagesByConvoIdNoConfirmation } from '../../interactions/conversationInteractions';
 import { groupInfoActions } from '../../state/ducks/metaGroups';
-import {
-  getCurrentlySelectedConversationOutsideRedux,
-  getLeftPaneConversationIdsCount,
-} from '../../state/selectors/conversations';
-import { assertUnreachable, stringify } from '../../types/sqlSharedTypes';
+import { getCurrentlySelectedConversationOutsideRedux } from '../../state/selectors/conversations';
+import { stringify } from '../../types/sqlSharedTypes';
 import {
   MetaGroupWrapperActions,
   UserGroupsWrapperActions,
@@ -30,6 +27,7 @@ import {
 import { OpenGroupUtils } from '../apis/open_group_api/utils';
 import { getSwarmPollingInstance } from '../apis/snode_api';
 import { DeleteAllFromGroupMsgNodeSubRequest } from '../apis/snode_api/SnodeRequestTypes';
+import { ConfigRecovery } from '../apis/snode_api/configRecovery';
 import { GroupUpdateMemberLeftMessage } from '../messages/outgoing/controlMessage/group_v2/to_group/GroupUpdateMemberLeftMessage';
 import { GroupUpdateMemberLeftNotificationMessage } from '../messages/outgoing/controlMessage/group_v2/to_group/GroupUpdateMemberLeftNotificationMessage';
 import { MessageSender } from '../sending';
@@ -38,6 +36,7 @@ import { ed25519Str } from '../utils/String';
 import { PreConditionFailed } from '../utils/errors';
 import { RunJobResult } from '../utils/job_runners/PersistedJob';
 import { GroupSync } from '../utils/job_runners/jobs/GroupSyncJob';
+import { UserSync } from '../utils/job_runners/jobs/UserSyncJob';
 import { LibSessionUtil } from '../utils/libsession/libsession_utils';
 import { SessionUtilContact } from '../utils/libsession/libsession_utils_contacts';
 import { SessionUtilConvoInfoVolatile } from '../utils/libsession/libsession_utils_convo_info_volatile';
@@ -46,35 +45,11 @@ import { DisappearingMessages } from '../disappearing_messages';
 import { StoreGroupRequestFactory } from '../apis/snode_api/factories/StoreGroupRequestFactory';
 import { ConversationTypeEnum } from '../../models/types';
 import { NetworkTime } from '../../util/NetworkTime';
-import { timeoutWithAbort } from '../utils/Promise';
+import { processBatch, timeoutWithAbort } from '../utils/Promise';
 import { DURATION } from '../constants';
-import { isSignWithRecoveryPhrase } from '../../util/storage';
-import {
-  getDismissedRecoveryPhrasePrompt,
-  getShowRecoveryPhrasePrompt,
-} from '../../state/selectors/settings';
-import { SettingsKey } from '../../data/settings-key';
+import { uuidV4 } from '../../util/uuid';
 
 let instance: ConvoController | null;
-
-export async function handleShowRecoveryPhrasePrompt() {
-  if (isSignWithRecoveryPhrase()) {
-    return;
-  }
-  const state = window.inboxStore?.getState();
-  if (state) {
-    const showRecoveryPhrasePrompt = getShowRecoveryPhrasePrompt(state);
-    const dismissedRecoveryPhrasePrompt = getDismissedRecoveryPhrasePrompt(state);
-    if (!dismissedRecoveryPhrasePrompt && !showRecoveryPhrasePrompt) {
-      const numberOfConvos = getLeftPaneConversationIdsCount(state);
-      if (numberOfConvos > 3) {
-        await window.setSettingValue(SettingsKey.dismissedRecoveryPhrasePrompt, true);
-      } else if (numberOfConvos > 2) {
-        await window.setSettingValue(SettingsKey.showRecoveryPhrasePrompt, true);
-      }
-    }
-  }
-}
 
 const getConvoHub = () => {
   if (instance) {
@@ -180,8 +155,6 @@ class ConvoController {
           data: conversation.getConversationModelProps(),
         })
       );
-
-      void handleShowRecoveryPhrasePrompt();
 
       return conversation;
     };
@@ -305,20 +278,24 @@ class ConvoController {
     }
     // we don't need to keep polling anymore.
     getSwarmPollingInstance().removePubkey(groupPk, 'deleteGroup');
+    // nothing polls it from here on, so nothing else would ever clear what recovery kept for it
+    await ConfigRecovery.forgetGroup(groupPk);
 
     const groupInUserGroup = await UserGroupsWrapperActions.getGroup(groupPk);
 
     // Let's check if we still have a MetaGroupWrapper for this group. If we don't we won't be able to do anything..
-    let metaGroupWrapperExists = false;
+    let metaGroupWrapperExistsAndHasEncKeys = false;
     try {
       await MetaGroupWrapperActions.infoGet(groupPk);
-      metaGroupWrapperExists = true;
+      const groupEncKeys = await MetaGroupWrapperActions.keyGetAll(groupPk);
+      // Note: if we don't have enc keys, even if we are an admin we cannot do anything, as we cannot encrypt a push()
+      metaGroupWrapperExistsAndHasEncKeys = groupEncKeys.length > 0;
     } catch {
       window.log.warn(`deleteGroup: MetaGroupWrapperActions for ${groupPk} does not exist.`);
     }
 
     // send the leave message before we delete everything for this group (including the key!)
-    if (sendLeaveMessage && metaGroupWrapperExists) {
+    if (sendLeaveMessage && metaGroupWrapperExistsAndHasEncKeys) {
       const failedToSendLeaveMessage = await leaveClosedGroup(groupPk, fromSyncMessage);
       if (PubKey.is03Pubkey(groupPk) && failedToSendLeaveMessage) {
         // this is caught and is adding an interaction notification message
@@ -362,7 +339,7 @@ class ConvoController {
         }
       }
     } else {
-      if (metaGroupWrapperExists) {
+      if (metaGroupWrapperExistsAndHasEncKeys) {
         let secretKey: Uint8Array | null = null;
         let weAreLastAdmin = false;
         // this is pretty ugly. We need to **try to check** if we are the last admin before we destroy.
@@ -442,6 +419,8 @@ class ConvoController {
     await LibSessionUtil.saveDumpsToDb(UserUtils.getOurPubKeyStrFromCache());
 
     await SessionUtilConvoInfoVolatile.removeGroupFromWrapper(groupPk);
+    // Our other devices only drop the group once this erase reaches our swarm
+    await UserSync.queueNewJobIfNeeded();
     // release the memory (and the current meta-dumps in memory for that group)
     window.log.info(`freeing meta group wrapper: ${ed25519Str(groupPk)}`);
     await MetaGroupWrapperActions.free(groupPk);
@@ -538,44 +517,40 @@ class ConvoController {
 
         const convoModels = await Data.getAllConversations();
         this.conversations.push(...convoModels);
+        window.log.debug(
+          `ConvoController::load: got ${convoModels.length} conversations in ${Date.now() - startLoad}ms`
+        );
 
-        const start = Date.now();
-        const numberOfVariants = LibSessionUtil.requiredUserVariants.length;
-        for (let index = 0; index < convoModels.length; index++) {
-          const convo = convoModels[index];
-          for (let wrapperIndex = 0; wrapperIndex < numberOfVariants; wrapperIndex++) {
-            const variant = LibSessionUtil.requiredUserVariants[wrapperIndex];
+        const refreshStart = Date.now();
 
-            switch (variant) {
-              case 'UserConfig':
-              case 'UserGroupsConfig':
-                break;
-              case 'ContactsConfig':
-                if (SessionUtilContact.isContactToStoreInWrapper(convo)) {
-                  await SessionUtilContact.refreshMappedValue(convo.id, true);
-                }
-                break;
-              case 'ConvoInfoVolatileConfig':
-                if (SessionUtilConvoInfoVolatile.isConvoToStoreInWrapper(convo)) {
-                  await SessionUtilConvoInfoVolatile.refreshConvoVolatileCached(
-                    convo.id,
-                    Boolean(convo.isClosedGroup() && convo.id.startsWith('05')),
-                    true
-                  );
+        // Filter conversations by what actually needs processing
+        const contactsToProcess = convoModels.filter(c =>
+          SessionUtilContact.isContactToStoreInWrapper(c)
+        );
+        const volatileToProcess = convoModels.filter(c =>
+          SessionUtilConvoInfoVolatile.isConvoToStoreInWrapper(c)
+        );
 
-                  await convo.refreshInMemoryDetails();
-                }
-                break;
+        window.log.info(
+          `Processing ${contactsToProcess.length} contacts and ${volatileToProcess.length} volatile convos`
+        );
 
-              default:
-                assertUnreachable(
-                  variant,
-                  `ConversationController: load() unhandled case "${variant}"`
-                );
-            }
-          }
-        }
-        window.log.info(`refreshAllWrappersMappedValues took ${Date.now() - start}ms`);
+        // Process contacts in batches
+        await processBatch(contactsToProcess, 500, async convo => {
+          await SessionUtilContact.refreshMappedValue(convo.id, true);
+        });
+
+        // Process volatile in batches
+        await processBatch(volatileToProcess, 500, async convo => {
+          await SessionUtilConvoInfoVolatile.refreshConvoVolatileCached(
+            convo.id,
+            Boolean(convo.isClosedGroup() && convo.id.startsWith('05')),
+            true
+          );
+          await convo.refreshInMemoryDetails();
+        });
+
+        window.log.info(`refreshAllWrappersMappedValues took ${Date.now() - refreshStart}ms`);
 
         this._initialFetchComplete = true;
         window?.log?.info(
@@ -734,11 +709,13 @@ async function leaveClosedGroup(groupPk: GroupPubkeyType, fromSyncMessage: boole
     groupPk,
     expirationType: 'unknown', // we keep that one **not** expiring
     expireTimer: 0,
+    dbMessageIdentifier: uuidV4(),
   });
 
   const ourLeavingNotificationMessage = new GroupUpdateMemberLeftNotificationMessage({
     createAtNetworkTimestamp,
     groupPk,
+    dbMessageIdentifier: uuidV4(),
     ...DisappearingMessages.getExpireDetailsForOutgoingMessage(convo, createAtNetworkTimestamp), // this one should be expiring with the convo expiring details
   });
 

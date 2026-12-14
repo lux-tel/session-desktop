@@ -9,14 +9,19 @@ import { useScrollToLoadedMessage } from '../../../../contexts/ScrollToLoadedMes
 import { useIsDetailMessageView } from '../../../../contexts/isDetailViewContext';
 import { IsMessageVisibleContext } from '../../../../contexts/isMessageVisibleContext';
 import { MessageModelType, MessageRenderingProps } from '../../../../models/messageType';
-import { StateType } from '../../../../state/reducer';
 import {
   useHideAvatarInMsgList,
+  useMessageDirection,
   useMessageIsDeleted,
+  useMessageIsUnsupported,
+  useMessageLinkPreview,
+  useMessageQuote,
   useMessageSelected,
+  useMessageServerTimestamp,
+  useMessageText,
+  useMessageTimestamp,
 } from '../../../../state/selectors';
 import {
-  getMessageContentSelectorProps,
   getQuotedMessageToAnimate,
   getShouldHighlightMessage,
 } from '../../../../state/selectors/conversations';
@@ -44,15 +49,15 @@ const StyledMessageContent = styled.div<{ $msgDirection: MessageModelType }>`
   align-self: ${props => (props.$msgDirection === 'incoming' ? 'flex-start' : 'flex-end')};
 `;
 
-const StyledMessageOpaqueContent = styled(MessageHighlighter)<{
+const StyledMessageOpaqueContent = styled.div<{
   $isIncoming: boolean;
   $highlight: boolean;
   $selected: boolean;
 }>`
   background: ${props =>
     props.$isIncoming
-      ? 'var(--message-bubbles-received-background-color)'
-      : 'var(--message-bubbles-sent-background-color)'};
+      ? 'var(--message-bubble-incoming-background-color)'
+      : 'var(--message-bubble-outgoing-background-color)'};
   align-self: ${props => (props.$isIncoming ? 'flex-start' : 'flex-end')};
   padding: var(--padding-message-content);
   border-radius: var(--border-radius-message-box);
@@ -70,10 +75,16 @@ export const MessageContent = (props: Props) => {
 
   const [highlight, setHighlight] = useState(false);
   const [didScroll, setDidScroll] = useState(false);
-  const contentProps = useSelector((state: StateType) =>
-    getMessageContentSelectorProps(state, props.messageId)
-  );
+
+  const direction = useMessageDirection(props.messageId);
+
+  const previews = useMessageLinkPreview(props.messageId);
+  const quote = useMessageQuote(props.messageId);
+  const text = useMessageText(props.messageId);
   const isDeleted = useMessageIsDeleted(props.messageId);
+  const isUnsupported = useMessageIsUnsupported(props.messageId);
+  const serverTimestamp = useMessageServerTimestamp(props.messageId);
+  const timestamp = useMessageTimestamp(props.messageId);
   const [isMessageVisible, setMessageIsVisible] = useState(false);
 
   const scrollToLoadedMessage = useScrollToLoadedMessage();
@@ -104,6 +115,7 @@ export const MessageContent = (props: Props) => {
       if (!highlight && !didScroll) {
         // scroll to me and flash me
         scrollToLoadedMessage(props.messageId, 'quote-or-search-result');
+
         setDidScroll(true);
         if (shouldHighlightMessage) {
           setHighlight(true);
@@ -127,15 +139,14 @@ export const MessageContent = (props: Props) => {
     shouldHighlightMessage,
   ]);
 
-  const toolTipTitle = useFormatFullDate(contentProps?.serverTimestamp || contentProps?.timestamp);
+  const toolTipTitle = useFormatFullDate(serverTimestamp || timestamp);
 
-  if (!contentProps) {
+  if (!props.messageId || !direction) {
     return null;
   }
 
-  const { direction, text, previews, quote } = contentProps;
-
-  const hasContentBeforeAttachment = !isEmpty(previews) || !isEmpty(quote) || !isEmpty(text);
+  const hasContentBeforeAttachment =
+    !isEmpty(previews) || !isEmpty(quote) || !isEmpty(text) || !!isDeleted || isUnsupported;
 
   return (
     <StyledMessageContent
@@ -167,31 +178,28 @@ export const MessageContent = (props: Props) => {
         <IsMessageVisibleContext.Provider value={isMessageVisible}>
           <ContextMessageProvider value={props.messageId}>
             {hasContentBeforeAttachment && (
-              <StyledMessageOpaqueContent
-                $isIncoming={direction === 'incoming'}
-                $highlight={highlight}
-                $selected={selected}
-              >
-                {!isDeleted && (
-                  <>
-                    <MessageQuote messageId={props.messageId} />
-                    <MessageLinkPreview
-                      messageId={props.messageId}
-                      handleImageError={handleImageError}
-                    />
-                  </>
-                )}
-                <MessageText messageId={props.messageId} />
-              </StyledMessageOpaqueContent>
+              <MessageHighlighter $highlight={highlight}>
+                <StyledMessageOpaqueContent
+                  $isIncoming={direction === 'incoming'}
+                  $highlight={highlight}
+                  $selected={selected}
+                >
+                  <MessageQuote messageId={props.messageId} />
+                  <MessageLinkPreview
+                    messageId={props.messageId}
+                    handleImageError={handleImageError}
+                  />
+
+                  <MessageText messageId={props.messageId} />
+                </StyledMessageOpaqueContent>
+              </MessageHighlighter>
             )}
-            {!isDeleted ? (
-              <MessageAttachment
-                messageId={props.messageId}
-                imageBroken={imageBroken}
-                handleImageError={handleImageError}
-                highlight={highlight}
-              />
-            ) : null}
+            <MessageAttachment
+              messageId={props.messageId}
+              imageBroken={imageBroken}
+              handleImageError={handleImageError}
+              highlight={highlight}
+            />
           </ContextMessageProvider>
         </IsMessageVisibleContext.Provider>
       </InView>

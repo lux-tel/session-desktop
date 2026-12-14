@@ -16,6 +16,11 @@ import { OnModalCloseContext, useOnModalClose } from '../contexts/OnModalCloseCo
 import { SessionButton, SessionButtonColor, SessionButtonType } from './basic/SessionButton';
 import type { ModalId } from '../state/ducks/modalDialog';
 import { useIsTopModal } from '../state/selectors/modal';
+import {
+  ModalHasActionButtonContext,
+  useModalHasActionButtonContext,
+} from '../contexts/ModalHasActionButtonContext';
+import { isEscapeKey } from '../util/keyboardShortcuts';
 
 type WithExtraLeftButton = {
   /**
@@ -94,8 +99,8 @@ const StyledModal = styled.div<{
   box-sizing: border-box;
   font-family: var(--font-default);
   background-color: var(--modal-background-content-color);
-  color: var(--modal-text-color);
-  border: 1px solid var(--border-color);
+  color: var(--text-primary-color);
+  border: var(--default-borders);
   border-radius: 13px;
   box-shadow: var(--modal-drop-shadow);
 
@@ -133,7 +138,6 @@ const StyledModalBody = styled.div<{ $shouldOverflow: boolean; $removeScrollbarG
   ${props => (!props.$removeScrollbarGutter ? 'scrollbar-gutter: stable;' : '')}
   margin: 0;
   font-family: var(--font-default);
-  line-height: var(--font-size-md);
   font-size: var(--font-size-md);
   height: 100%;
   overflow-y: ${props => (props.$shouldOverflow ? 'auto' : 'hidden')};
@@ -247,6 +251,8 @@ type SessionWrapperModalType = {
   $flexGap?: string;
   style?: Omit<CSSProperties, 'maxWidth' | 'minWidth' | 'padding' | 'border'>;
   modalId: ModalId;
+  clickOutsideDeactivates?: boolean;
+  showFloatingCloseButton?: boolean;
 };
 
 const useNeedsSpacerOnSide = ({
@@ -325,6 +331,7 @@ export const ModalBasicHeader = ({
   }) => {
   const onClose = useOnModalClose();
   const scrolled = useIsModalScrolled();
+  const hasActionButton = useModalHasActionButtonContext();
 
   return (
     <StyledModalHeader
@@ -355,7 +362,9 @@ export const ModalBasicHeader = ({
       </Flex>
       <StyledTitle
         $bigHeader={bigHeader}
-        tabIndex={!showExitIcon && !extraLeftButton ? 0 : undefined}
+        // Make the title clickable (needed for the focus trap to work),
+        // when it appears that we do have buttons in the modal
+        tabIndex={!showExitIcon && !extraLeftButton && !hasActionButton ? 0 : undefined}
         data-testid="modal-heading"
       >
         {title}
@@ -392,6 +401,28 @@ export const ModalBasicHeader = ({
   );
 };
 
+const StyledFloatingCloseButtonContainer = styled.div`
+  position: absolute;
+  top: var(--margins-md);
+  right: var(--margins-md);
+  padding: var(--margins-xs);
+  border-radius: 100%;
+  background-color: var(--background-tertiary-color);
+`;
+
+function FloatingCloseButton({ onClick }: { onClick?: () => void }) {
+  return (
+    <StyledFloatingCloseButtonContainer>
+      <SessionLucideIconButton
+        unicode={LUCIDE_ICONS_UNICODE.X}
+        onClick={onClick}
+        iconSize="large"
+        iconColor="var(--text-primary-color)"
+      />
+    </StyledFloatingCloseButtonContainer>
+  );
+}
+
 /**
  * A generic modal component that is constructed from a provided header, body and some actions.
  */
@@ -411,6 +442,10 @@ export const SessionWrapperModal = (props: SessionWrapperModalType & { onClose?:
     $flexGap,
     modalId,
     moveHeaderIntoScrollableBody,
+    buttonChildren,
+    // TODO: make this work with the focus trap
+    clickOutsideDeactivates = true,
+    showFloatingCloseButton = false,
   } = props;
 
   const [scrolled, setScrolled] = useState(false);
@@ -423,11 +458,10 @@ export const SessionWrapperModal = (props: SessionWrapperModalType & { onClose?:
     if (!isTopModal) {
       return false;
     }
-    return event.key === 'Esc' || event.key === 'Escape';
+    return isEscapeKey(event);
   }, onClose);
-
   const handleClick = (e: any) => {
-    if (!modalRef.current?.contains(e.target)) {
+    if (clickOutsideDeactivates && !modalRef.current?.contains(e.target)) {
       onClose?.();
     }
   };
@@ -443,47 +477,54 @@ export const SessionWrapperModal = (props: SessionWrapperModalType & { onClose?:
     props.headerChildren && moveHeaderIntoScrollableBody ? props.headerChildren : null;
 
   return (
-    <SessionFocusTrap allowOutsideClick={allowOutsideClick} initialFocus={() => modalRef.current}>
+    <SessionFocusTrap
+      focusTrapId="SessionWrapperModal"
+      allowOutsideClick={allowOutsideClick}
+      initialFocus={() => modalRef.current}
+    >
       <IsModalScrolledContext.Provider value={scrolled}>
-        <OnModalCloseContext.Provider value={onClose ?? null}>
-          <StyledRootDialog
-            $shouldOverflow={shouldOverflow}
-            className={clsx('modal', classes)}
-            onMouseDown={handleClick}
-            role="dialog"
-            data-testid={modalDataTestId}
-            dir={htmlDirection}
-          >
-            <StyledModal
-              $contentMaxWidth={$contentMaxWidth}
-              $contentMinWidth={$contentMinWidth}
-              $padding={padding}
-              style={style}
-              $topAnchor={topAnchor ?? 'center'}
-              ref={modalRef}
-              data-modal-id={modalId}
+        <ModalHasActionButtonContext.Provider value={!!buttonChildren}>
+          <OnModalCloseContext.Provider value={onClose ?? null}>
+            <StyledRootDialog
+              $shouldOverflow={shouldOverflow}
+              className={clsx('modal', classes)}
+              onMouseDown={handleClick}
+              role="dialog"
+              data-testid={modalDataTestId}
+              dir={htmlDirection}
             >
-              {separateHeader}
-              <StyledModalBody
-                onScroll={handleScroll}
-                $shouldOverflow={shouldOverflow}
-                $removeScrollbarGutter={removeScrollbarGutter}
+              <StyledModal
+                $contentMaxWidth={$contentMaxWidth}
+                $contentMinWidth={$contentMinWidth}
+                $padding={padding}
+                style={style}
+                $topAnchor={topAnchor ?? 'center'}
+                ref={modalRef}
+                data-modal-id={modalId}
               >
-                {bodyHeader}
-                <Flex
-                  $container={true}
-                  $alignItems="center"
-                  $flexDirection="column"
-                  $paddingInline="var(--margins-lg)" // add the padding here so that the rest of the modal isn't affected (including buttonChildren/ModalHeader)
-                  $flexGap={$flexGap}
+                {separateHeader}
+                <StyledModalBody
+                  onScroll={handleScroll}
+                  $shouldOverflow={shouldOverflow}
+                  $removeScrollbarGutter={removeScrollbarGutter}
                 >
-                  {props.children}
-                </Flex>
-                {props.buttonChildren ? props.buttonChildren : <SpacerLG />}
-              </StyledModalBody>
-            </StyledModal>
-          </StyledRootDialog>
-        </OnModalCloseContext.Provider>
+                  {bodyHeader}
+                  <Flex
+                    $container={true}
+                    $alignItems="center"
+                    $flexDirection="column"
+                    $paddingInline="var(--margins-lg)" // add the padding here so that the rest of the modal isn't affected (including buttonChildren/ModalHeader)
+                    $flexGap={$flexGap}
+                  >
+                    {props.children}
+                  </Flex>
+                  {buttonChildren ? buttonChildren : <SpacerLG />}
+                </StyledModalBody>
+                {showFloatingCloseButton ? <FloatingCloseButton onClick={onClose} /> : null}
+              </StyledModal>
+            </StyledRootDialog>
+          </OnModalCloseContext.Provider>
+        </ModalHasActionButtonContext.Provider>
       </IsModalScrolledContext.Provider>
     </SessionFocusTrap>
   );

@@ -1,4 +1,4 @@
-import _, { debounce, isEmpty, isUndefined } from 'lodash';
+import _, { debounce, isEmpty } from 'lodash';
 
 import { connect } from 'react-redux';
 import styled from 'styled-components';
@@ -6,7 +6,7 @@ import styled from 'styled-components';
 import { AbortController } from 'abort-controller';
 
 import autoBind from 'auto-bind';
-import { Component, createRef, RefObject, KeyboardEvent } from 'react';
+import { Component, createRef, RefObject, KeyboardEvent, type ClipboardEvent } from 'react';
 import { FrequentlyUsed } from 'emoji-mart';
 import * as MIME from '../../../types/MIME';
 import { SessionEmojiPanel, StyledEmojiPanel } from '../SessionEmojiPanel';
@@ -21,6 +21,7 @@ import { StateType } from '../../../state/reducer';
 import { getQuotedMessage, getSelectedConversation } from '../../../state/selectors/conversations';
 import {
   getIsSelectedBlocked,
+  getSelectedCanAddAttachments,
   getSelectedCanWrite,
   getSelectedConversationKey,
   useSelectedConversationKey,
@@ -33,7 +34,6 @@ import {
   StagedAttachmentImportedType,
   StagedPreviewImportedType,
 } from '../../../util/attachment/attachmentsUtil';
-import { CaptionEditor } from '../../CaptionEditor';
 import { Flex } from '../../basic/Flex';
 import { getMediaPermissionsSettings } from '../../settings/SessionSettings';
 import { getDraftForConversation, updateDraftForConversation } from '../SessionConversationDrafts';
@@ -45,30 +45,54 @@ import {
   SendMessageButton,
   StartRecordingButton,
   ToggleEmojiButton,
+  ToggleGifButton,
 } from './CompositionButtons';
 import { CompositionTextArea } from './CompositionTextArea';
 import { HTMLDirection } from '../../../util/i18n/rtlSupport';
 import type { FixedBaseEmoji } from '../../../types/Reaction';
 import { CharacterCount } from './CharacterCount';
-import { Constants } from '../../../session';
+import LIBSESSION_CONSTANTS from '../../../session/utils/libsession/libsession_constants';
 import type { CompositionInputRef } from './CompositionInput';
 import { useShowBlockUnblock } from '../../menuAndSettingsHooks/useShowBlockUnblock';
 import { showLocalizedPopupDialog } from '../../dialog/LocalizedPopupDialog';
 import { formatNumber } from '../../../util/i18n/formatting/generics';
 import { getFeatureFlag } from '../../../state/ducks/types/releasedFeaturesReduxTypes';
 import { showSessionCTA } from '../../dialog/SessionCTA';
-import { tStripped } from '../../../localization/localeTools';
 import type { ProcessedLinkPreviewThumbnailType } from '../../../webworker/workers/node/image_processor/image_processor';
 import { CTAVariant } from '../../dialog/cta/types';
 import { selectWeAreProUser } from '../../../hooks/useHasPro';
+import { currentUserProofIsValid } from '../../../session/utils/ProAccess';
+import { closeContextMenus } from '../../../util/contextMenu';
+import type { MessageAttributes } from '../../../models/messageType';
+import { updateOutgoingLightBoxOptions } from '../../../state/ducks/modalDialog';
+import { isEnterKey, isEscapeKey } from '../../../util/keyboardShortcuts';
+import type { CommunityInvitation } from '../../../session/messages/outgoing/visibleMessage/VisibleMessage';
+import { SessionGifPanel } from './gif/SessionGifPanel';
 
 export interface ReplyingToMessageProps {
   convoId: string;
-  id: string; // this is the quoted message timestamp
+
+  /**
+   * this is the local id of that message (i.e the uuid that we generate to identify it)
+   */
+  id: string;
   author: string;
-  timestamp: number;
+  /**
+   * This is the quoted message timestamp, i.e. what we will send as reference of the message we are quoting
+   */
+  referencedMessageSentAt: number;
   text?: string;
   attachments?: Array<any>;
+  /**
+   * For the auto focus on the `CompositionBox` to work on reply,
+   * we need to make sure every reply to a message is unique.
+   * This is not the case when the user tries to reply twice to the same message,
+   * which is why we also need to create a unique change for each reply action made the user.
+   *
+   * This `quotedAt` is a `Date.now()` of when the user made the reply action.
+   * It will force a refocus on the CompositionBox even if the same message was quoted twice.
+   */
+  quotedAt: number;
 }
 
 export type StagedLinkPreviewData = {
@@ -79,17 +103,17 @@ export type StagedLinkPreviewData = {
 };
 
 export type StagedAttachmentType = AttachmentType & {
+  stagedAttachmentId: string;
   file: File;
   path?: string; // a bit hacky, but this is the only way to make our sending audio message be playable, this must be used only for those message
 };
 
-export type SendMessageType = {
+export type SendMessageType = Pick<MessageAttributes, 'quote'> & {
   conversationId: string;
   body: string;
   attachments: Array<StagedAttachmentImportedType> | undefined;
-  quote: any | undefined;
-  preview: any | undefined;
-  groupInvitation: { url: string | undefined; name: string } | undefined;
+  preview: Array<StagedPreviewImportedType> | undefined;
+  communityInvitation: CommunityInvitation | undefined;
 };
 
 interface Props {
@@ -102,23 +126,22 @@ interface Props {
   quotedMessageProps?: ReplyingToMessageProps;
   stagedAttachments: Array<StagedAttachmentType>;
   onChoseAttachments: (newAttachments: Array<File>) => void;
+  canAddAttachments: boolean;
   htmlDirection: HTMLDirection;
 }
 
 interface State {
   showRecordingView: boolean;
   initialDraft: string;
+  /**
+   * This is an html draft (not a plain text draft. It contains html elements)
+   */
   draft: string;
   showEmojiPanel: boolean;
+  showGifPanel: boolean;
   lastSelectedLength: number; // used for emoji panel replacement
   ignoredLink?: string; // set the ignored url when users closed the link preview
   stagedLinkPreview?: StagedLinkPreviewData;
-  showCaptionEditor?: AttachmentType;
-  characterCount?: number;
-}
-
-function getSendableTextLength(v: string): number {
-  return v.trim().replace(/^\n+|\n+$/g, '').length;
 }
 
 const getDefaultState = (newConvoId?: string) => {
@@ -128,11 +151,10 @@ const getDefaultState = (newConvoId?: string) => {
     initialDraft: draft,
     showRecordingView: false,
     showEmojiPanel: false,
+    showGifPanel: false,
     lastSelectedLength: 0,
     ignoredLink: undefined,
     stagedLinkPreview: undefined,
-    showCaptionEditor: undefined,
-    characterCount: getSendableTextLength(draft),
   };
 };
 
@@ -157,7 +179,7 @@ const StyledSendMessageInput = styled.div<{ dir?: HTMLDirection }>`
 
   .mention-container {
     border-radius: var(--border-radius);
-    box-shadow: var(--suggestions-shadow);
+    box-shadow: rgba(0, 0, 0, 0.24) 0px 3px 8px;
     background-color: var(--suggestions-background-color);
     z-index: 3;
     min-width: 100px;
@@ -180,7 +202,7 @@ const StyledSendMessageInput = styled.div<{ dir?: HTMLDirection }>`
         padding-top: var(--margins-xs);
         padding-bottom: var(--margins-xs);
         background-color: var(--suggestions-background-color);
-        color: var(--suggestions-text-color);
+        color: var(--text-primary-color);
         transition: var(--default-duration);
 
         &:hover,
@@ -190,6 +212,11 @@ const StyledSendMessageInput = styled.div<{ dir?: HTMLDirection }>`
       }
     }
   }
+`;
+
+const StyledCompositionContainer = styled.div`
+  border-top: var(--default-borders);
+  z-index: 1;
 `;
 
 const StyledRightCompositionBoxButtonContainer = styled.div`
@@ -216,6 +243,7 @@ class CompositionBoxInner extends Component<Props, State> {
   private container: RefObject<HTMLDivElement | null>;
   private readonly emojiPanel: RefObject<HTMLDivElement | null>;
   private readonly emojiPanelButton: any;
+  private readonly showGifsButtonRef: RefObject<HTMLButtonElement | null>;
   private linkPreviewAbortController?: AbortController;
 
   constructor(props: Props) {
@@ -225,6 +253,7 @@ class CompositionBoxInner extends Component<Props, State> {
     this.inputRef = createRef();
     this.fileInput = createRef();
     this.container = createRef();
+    this.showGifsButtonRef = createRef();
 
     // Emojis
     this.emojiPanel = createRef();
@@ -235,17 +264,11 @@ class CompositionBoxInner extends Component<Props, State> {
 
   public componentDidMount() {
     setTimeout(this.focusCompositionBox, 500);
-    if (this.container.current) {
-      this.container.current.addEventListener('paste', this.handlePaste);
-    }
   }
 
   public componentWillUnmount() {
     this.linkPreviewAbortController?.abort();
     this.linkPreviewAbortController = undefined;
-    if (this.container.current) {
-      this.container.current.removeEventListener('paste', this.handlePaste);
-    }
   }
 
   public componentDidUpdate(prevProps: Props, _prevState: State) {
@@ -260,6 +283,9 @@ class CompositionBoxInner extends Component<Props, State> {
     // focus the composition box when user clicks start to reply to a message
     if (!_.isEqual(prevProps.quotedMessageProps, this.props.quotedMessageProps)) {
       this.focusCompositionBox();
+      setTimeout(() => {
+        this.focusCompositionBox();
+      }, 50);
     }
   }
 
@@ -287,26 +313,15 @@ class CompositionBoxInner extends Component<Props, State> {
           )
         }
         {this.renderAttachmentsStaged()}
-        <div className="composition-container">
+        <StyledCompositionContainer>
           {showRecordingView ? this.renderRecordingView() : this.renderCompositionView()}
           <BlockedOverlayOnCompositionBox />
-        </div>
+        </StyledCompositionContainer>
       </Flex>
     );
   }
 
-  private handleClick(e: any) {
-    if (
-      (this.emojiPanel?.current && this.emojiPanel.current.contains(e.target)) ||
-      (this.emojiPanelButton?.current && this.emojiPanelButton.current.contains(e.target))
-    ) {
-      return;
-    }
-
-    this.hideEmojiPanel();
-  }
-
-  private handlePaste(e: ClipboardEvent) {
+  private handlePaste(e: ClipboardEvent<HTMLDivElement>) {
     if (!e.clipboardData) {
       return;
     }
@@ -330,26 +345,29 @@ class CompositionBoxInner extends Component<Props, State> {
       }
     }
     if (imgBlob !== null) {
-      const file = imgBlob;
-      window?.log?.info('Adding attachment from clipboard', file);
-      this.props.onChoseAttachments([file]);
+      if (this.props.canAddAttachments) {
+        const file = imgBlob;
+        window?.log?.info('Adding attachment from clipboard', file);
+        this.props.onChoseAttachments([file]);
 
-      e.preventDefault();
-      e.stopPropagation();
+        e.preventDefault();
+        e.stopPropagation();
+      } else {
+        window?.log?.info('Cannot add attachment from clipboard (canAddAttachments is false)');
+      }
     }
   }
 
   private showEmojiPanel() {
-    document.addEventListener('mousedown', this.handleClick, false);
     this.setState({ lastSelectedLength: window.getSelection()?.toString().length ?? 0 });
 
+    closeContextMenus();
     this.setState({
       showEmojiPanel: true,
     });
   }
 
   private hideEmojiPanel() {
-    document.removeEventListener('mousedown', this.handleClick, false);
     this.setState({ lastSelectedLength: 0 });
 
     this.setState({
@@ -360,7 +378,7 @@ class CompositionBoxInner extends Component<Props, State> {
   }
 
   private setDraft(draft: string) {
-    this.setState({ draft, characterCount: this.getSendableText().length });
+    this.setState({ draft });
   }
 
   private setStagedLinkPreview(linkPreview: StagedLinkPreviewData) {
@@ -375,6 +393,26 @@ class CompositionBoxInner extends Component<Props, State> {
     }
   }
 
+  private toggleGifPanel() {
+    if (this.state.showGifPanel) {
+      this.hideGifPanel();
+    } else {
+      this.showGifPanel();
+    }
+  }
+
+  private showGifPanel() {
+    this.setState({
+      showGifPanel: true,
+    });
+  }
+
+  private hideGifPanel() {
+    this.setState({
+      showGifPanel: false,
+    });
+  }
+
   private renderRecordingView() {
     return (
       <SessionRecording
@@ -386,7 +424,7 @@ class CompositionBoxInner extends Component<Props, State> {
   }
 
   private renderCompositionView() {
-    const { showEmojiPanel, characterCount } = this.state;
+    const { showEmojiPanel, showGifPanel } = this.state;
     const { typingEnabled, isBlocked } = this.props;
 
     // we can only send a message if the conversation allows writing in it AND
@@ -418,6 +456,10 @@ class CompositionBoxInner extends Component<Props, State> {
         {typingEnabled || isBlocked ? (
           <AddStagedAttachmentButton onClick={this.onChooseAttachment} />
         ) : null}
+        {typingEnabled ? (
+          <ToggleGifButton onClick={this.toggleGifPanel} ref={this.showGifsButtonRef} />
+        ) : null}
+
         <input
           className="hidden"
           placeholder="Attachment"
@@ -426,7 +468,13 @@ class CompositionBoxInner extends Component<Props, State> {
           type="file"
           onChange={this.onChoseAttachment}
         />
-        <StyledSendMessageInput role="main" dir={this.props.htmlDirection} ref={this.container}>
+        <StyledSendMessageInput
+          role="main"
+          dir={this.props.htmlDirection}
+          ref={this.container}
+          // We handle paste at this level as the recording view is messing with the document listeners.
+          onPaste={this.handlePaste}
+        >
           <CompositionTextArea
             draft={this.state.draft}
             initialDraft={this.state.initialDraft}
@@ -451,64 +499,56 @@ class CompositionBoxInner extends Component<Props, State> {
           <StyledEmojiPanelContainer role="button" dir={this.props.htmlDirection}>
             <SessionEmojiPanel
               ref={this.emojiPanel}
-              show={showEmojiPanel}
               onEmojiClicked={this.onEmojiClick}
-              onKeyDown={this.onKeyDown}
+              onClose={this.hideEmojiPanel}
+              show={showEmojiPanel}
             />
           </StyledEmojiPanelContainer>
         ) : null}
-        {!isUndefined(characterCount) ? <CharacterCount count={characterCount} /> : null}
+        {showGifPanel ? (
+          <SessionGifPanel
+            show={showGifPanel}
+            onChoseAttachments={this.props.onChoseAttachments}
+            closeGifPicker={this.hideGifPanel}
+            buttonRef={this.showGifsButtonRef}
+          />
+        ) : null}
+        <CharacterCount text={this.getSendableTextFromDraft()} />
       </StyledCompositionBoxContainer>
     );
   }
 
   private onClickAttachment(attachment: AttachmentType) {
-    this.setState({ showCaptionEditor: attachment });
-  }
+    const stagedAttachment = this.props.stagedAttachments.find(a => a.url === attachment.url);
+    // For JPEG images, attachment.url is a low-quality thumbnail.
+    // Use the original file to get the full-quality image for the lightbox.
+    const fullUrl =
+      attachment.videoUrl ||
+      (stagedAttachment?.file ? URL.createObjectURL(stagedAttachment.file) : attachment.url);
 
-  private renderCaptionEditor(attachment?: AttachmentType) {
-    if (attachment) {
-      const onSave = (caption: string) => {
-        // eslint-disable-next-line no-param-reassign
-        attachment.caption = caption;
-        ToastUtils.pushToastInfo('saved', tStripped('saved'));
-        // close the light box on save
-        this.setState({
-          showCaptionEditor: undefined,
-        });
-      };
-
-      const url = attachment.videoUrl || attachment.url;
-      return (
-        <CaptionEditor
-          attachment={attachment}
-          url={url}
-          onSave={onSave}
-          caption={attachment.caption}
-          onClose={() => {
-            this.setState({
-              showCaptionEditor: undefined,
-            });
-          }}
-        />
-      );
-    }
-    return null;
+    window.inboxStore?.dispatch(
+      updateOutgoingLightBoxOptions({
+        attachment,
+        url: fullUrl,
+        onClose: () => {
+          if (stagedAttachment?.file && fullUrl !== attachment.url) {
+            URL.revokeObjectURL(fullUrl);
+          }
+          window.inboxStore?.dispatch(updateOutgoingLightBoxOptions(null));
+        },
+      })
+    );
   }
 
   private renderAttachmentsStaged() {
     const { stagedAttachments } = this.props;
-    const { showCaptionEditor } = this.state;
     if (stagedAttachments && stagedAttachments.length) {
       return (
-        <>
-          <StagedAttachmentList
-            attachments={stagedAttachments}
-            onClickAttachment={this.onClickAttachment}
-            onAddAttachment={this.onChooseAttachment}
-          />
-          {this.renderCaptionEditor(showCaptionEditor)}
-        </>
+        <StagedAttachmentList
+          attachments={stagedAttachments}
+          onClickAttachment={this.onClickAttachment}
+          onAddAttachment={this.onChooseAttachment}
+        />
       );
     }
     return null;
@@ -548,17 +588,24 @@ class CompositionBoxInner extends Component<Props, State> {
    * @param event - Keyboard event.
    */
   private async onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (isEscapeKey(event) && this.state.showEmojiPanel) {
+      this.hideEmojiPanel();
+      return;
+    }
+    if (event.key === 'e' && (event.ctrlKey || event.metaKey)) {
+      this.toggleEmojiPanel();
+      return;
+    }
     const isShiftSendEnabled = !!window.getSettingValue(SettingsKey.hasShiftSendEnabled);
     if (
       !event.nativeEvent.isComposing &&
-      event.key === 'Enter' &&
+      isEnterKey(event) &&
       isShiftSendEnabled === event.shiftKey
     ) {
       event.preventDefault();
       event.stopPropagation();
       await this.onSendMessage();
     }
-    // TODO: Add support for closing the emoji panel, probably should pass an onClose function to it
 
     // TODO: fix the bug with the pageup/down keys popping out the right panel when the box has text in it.
     if (this.state.draft.length && (event.key === 'PageUp' || event.key === 'PageDown')) {
@@ -571,30 +618,27 @@ class CompositionBoxInner extends Component<Props, State> {
     }
   }
 
-  private getSendableText(): string {
-    const input = this.inputRef.current;
-
-    if (!input) {
-      return '';
-    }
-
-    return input
-      .getRawValue(nodeTree =>
-        nodeTree.querySelectorAll('span[data-user-id]').forEach(span => {
-          const id = span.getAttribute('data-user-id');
-          // eslint-disable-next-line no-param-reassign -- intentional mutation of the clone to replace display with id
-          span.textContent = id ? `@${id}` : span.textContent;
-        })
-      )
-      .trim()
-      .replace(/^\n+|\n+$/g, '');
+  /**
+   * Our draft contains html elements to render mentions and custom actions.
+   * Before sending and to check the character count, we need to remove those html elements and replace those with
+   * the correct content.
+   * This is what this function does.
+   */
+  private getSendableTextFromDraft(): string {
+    const { draft } = this.state;
+    const doc = new DOMParser().parseFromString(`<div>${draft}</div>`, 'text/html');
+    doc.querySelectorAll('span[data-user-id]').forEach(span => {
+      const id = span.getAttribute('data-user-id');
+      // eslint-disable-next-line no-param-reassign
+      span.textContent = id ? `@${id}` : span.textContent;
+    });
+    const cleaned = doc.body.textContent?.trim().replace(/^\n+|\n+$/g, '') ?? '';
+    return cleaned;
   }
 
-  /**
-   * This is a significantly cheaper version of calling @see {@link getSendableText} and getting the length
-   */
-  private isTextSendable(): boolean {
-    return getSendableTextLength(this.state.draft) > 0;
+  private isTextSendable() {
+    const text = this.getSendableTextFromDraft();
+    return text.length > 0;
   }
 
   private async onSendMessage() {
@@ -618,18 +662,24 @@ class CompositionBoxInner extends Component<Props, State> {
 
     this.linkPreviewAbortController?.abort();
 
-    const isProAvailable = getFeatureFlag('proAvailable');
+    // The limit is ACCESS — read live, at the moment of sending, because that is when it has to be
+    // true. `hasPro` below is DISPLAY, and is only used to pick which explanation the user gets: a
+    // plan that reads active but holds no usable proof should be told the message is too long, not
+    // invited to buy what it already has.
+    const weCanSendProLength = currentUserProofIsValid();
 
-    const charLimit = hasPro
-      ? Constants.CONVERSATION.MAX_MESSAGE_CHAR_COUNT_PRO
-      : Constants.CONVERSATION.MAX_MESSAGE_CHAR_COUNT_STANDARD;
+    const charLimit = weCanSendProLength
+      ? LIBSESSION_CONSTANTS.MESSAGE_CHARACTER_LIMIT_PRO
+      : LIBSESSION_CONSTANTS.MESSAGE_CHARACTER_LIMIT_STANDARD;
 
-    const text = this.getSendableText();
+    const text = this.getSendableTextFromDraft();
 
-    if (text.length > charLimit) {
+    const codepointCount = [...text].length;
+
+    if (codepointCount > charLimit) {
       const dispatch = window.inboxStore?.dispatch;
       if (dispatch) {
-        if (isProAvailable && !hasPro) {
+        if (getFeatureFlag('proAvailable') && !hasPro) {
           showSessionCTA(CTAVariant.PRO_MESSAGE_CHARACTER_LIMIT, dispatch);
         } else {
           showLocalizedPopupDialog(
@@ -665,13 +715,6 @@ class CompositionBoxInner extends Component<Props, State> {
     }
 
     // Send message
-    const extractedQuotedMessageProps = _.pick(
-      quotedMessageProps,
-      'id',
-      'author',
-      'text',
-      'attachments'
-    );
 
     // we consider that a link preview without a title at least is not a preview
     const linkPreview =
@@ -686,9 +729,14 @@ class CompositionBoxInner extends Component<Props, State> {
         conversationId: selectedConversationKey,
         body: text.trim(),
         attachments: attachments || [],
-        quote: extractedQuotedMessageProps,
+        quote: quotedMessageProps
+          ? {
+              author: quotedMessageProps.author,
+              timestamp: quotedMessageProps.referencedMessageSentAt,
+            }
+          : undefined,
         preview: previews,
-        groupInvitation: undefined,
+        communityInvitation: undefined,
       });
 
       window.inboxStore?.dispatch(
@@ -702,7 +750,6 @@ class CompositionBoxInner extends Component<Props, State> {
         stagedLinkPreview: undefined,
         ignoredLink: undefined,
         draft: '',
-        characterCount: 0,
       });
       updateDraftForConversation({
         conversationKey: selectedConversationKey,
@@ -765,15 +812,12 @@ class CompositionBoxInner extends Component<Props, State> {
       contentType: MIME.AUDIO_MP3,
     });
     // { ...savedAudioFile, path: savedAudioFile.path },
-    const audioAttachment: StagedAttachmentType = {
-      file: new File([], 'session-audio-message'), // this is just to emulate a file for the staged attachment type of that audio file
+    const audioAttachment: StagedAttachmentImportedType = {
       contentType: MIME.AUDIO_MP3,
       size: savedAudioFile.size,
-      fileSize: null,
       screenshot: null,
       fileName: 'session-audio-message',
       thumbnail: null,
-      url: '',
       isVoiceMessage: true,
       path: savedAudioFile.path,
     };
@@ -784,7 +828,7 @@ class CompositionBoxInner extends Component<Props, State> {
       attachments: [audioAttachment],
       preview: undefined,
       quote: undefined,
-      groupInvitation: undefined,
+      communityInvitation: undefined,
     });
 
     this.onExitVoiceNoteView();
@@ -826,6 +870,7 @@ const mapStateToProps = (state: StateType) => {
     selectedConversationKey: getSelectedConversationKey(state),
     typingEnabled: getSelectedCanWrite(state),
     isBlocked: getIsSelectedBlocked(state),
+    canAddAttachments: getSelectedCanAddAttachments(state),
   };
 };
 

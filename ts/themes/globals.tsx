@@ -25,7 +25,6 @@ type ThemeGlobals = {
   /* Typography */
   /* Font Families */
   '--font-default': string;
-  '--font-accent': string;
   '--font-mono': string;
   '--font-icon': string;
 
@@ -79,9 +78,14 @@ type ThemeGlobals = {
   /* Border Radius */
   '--border-radius': string;
   '--border-radius-message-box': string;
+  /**
+   * 1px solid var(--borders-color)
+   */
+  '--default-borders': string;
 
   /* Sizes */
   '--main-view-header-height': string;
+  '--main-view-header-height-number': number;
   '--composition-container-height': string;
   '--search-input-height': string;
   // The min height of the panel button container.
@@ -99,7 +103,7 @@ type ThemeGlobals = {
   '--duration-session-spinner': string;
   '--duration-spinner': string;
   '--duration-pulse': string;
-  '--duration-right-panel': string;
+  '--duration-right-panel-seconds': number;
   '--duration-progress-bar': number;
   '--duration-fadein': number;
   '--duration-modal-error-faded': string;
@@ -174,20 +178,40 @@ export function getThemeValue(key: ThemeKeys) {
   return getComputedStyle(document.documentElement).getPropertyValue(key);
 }
 
+let themeStyleEl: HTMLStyleElement | null = null;
+const themeVariables = new Map<string, string>();
+
+function getOrCreateThemeStyleEl(): HTMLStyleElement {
+  if (!themeStyleEl) {
+    themeStyleEl = document.createElement('style');
+    themeStyleEl.id = 'session-theme-variables';
+    document.head.appendChild(themeStyleEl);
+  }
+  return themeStyleEl;
+}
+
+function rebuildThemeStyleEl() {
+  const el = getOrCreateThemeStyleEl();
+  const declarations = [...themeVariables.entries()].map(([k, v]) => `  ${k}: ${v};`).join('\n');
+  el.textContent = `:root {\n${declarations}\n}`;
+}
+
 export function setThemeValues(variables: Theme) {
   // eslint-disable-next-line no-restricted-syntax
   for (const [key, value] of Object.entries(variables)) {
-    document.documentElement.style.setProperty(
-      key,
-      typeof value === 'string' ? value : value.toString()
-    );
+    themeVariables.set(key, typeof value === 'string' ? value : value.toString());
   }
+  rebuildThemeStyleEl();
+}
+
+export function setSingleThemeValue(key: ThemeKeys, value: string) {
+  themeVariables.set(key, value);
+  rebuildThemeStyleEl();
 }
 
 // These are only set once in the global style (at root).
 export const THEME_GLOBALS: ThemeGlobals = {
-  '--font-default': 'Roboto',
-  '--font-accent': 'Loor',
+  '--font-default': 'Roboto, NotoColorEmoji',
   '--font-mono': 'Roboto Mono',
   '--font-icon': 'Lucide',
 
@@ -235,8 +259,10 @@ export const THEME_GLOBALS: ThemeGlobals = {
 
   '--border-radius': '5px',
   '--border-radius-message-box': '16px',
+  '--default-borders': '1px solid var(--borders-color)',
 
   '--main-view-header-height': '68px',
+  '--main-view-header-height-number': 68,
   '--composition-container-height': '60px',
   '--search-input-height': '34px',
   '--panel-button-container-min-height': '70px',
@@ -250,7 +276,7 @@ export const THEME_GLOBALS: ThemeGlobals = {
   '--duration-session-spinner': setDurationStr('0.6s'),
   '--duration-spinner': setDurationStr('3000ms'),
   '--duration-pulse': setDurationStr('1s'),
-  '--duration-right-panel': setDurationStr('0.3s'),
+  '--duration-right-panel-seconds': setDurationNum(0.3),
   '--duration-progress-bar': setDurationNum(0.5),
   '--duration-fadein': setDurationNum(1),
   '--duration-modal-error-faded': setDurationStr('100ms'),

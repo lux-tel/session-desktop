@@ -11,7 +11,6 @@ import {
   type MessageAttributesOptionals,
 } from '../models/messageType';
 import { StorageItem } from '../node/storage_item';
-import { Quote } from '../receiver/types';
 import { getSodiumRenderer } from '../session/crypto';
 import { DisappearingMessages } from '../session/disappearing_messages';
 import { fromArrayBufferToBase64, fromBase64ToArrayBuffer } from '../session/utils/String';
@@ -33,6 +32,7 @@ import {
   FindAllMessageHashesInConversationTypeArgs,
 } from './sharedDataTypes';
 import { GuardNode, Snode } from './types';
+import type { FetchMessageSharedResult } from '../state/ducks/types';
 
 const ERASE_SQL_KEY = 'erase-sql-key';
 const ERASE_ATTACHMENTS_KEY = 'erase-attachments';
@@ -160,16 +160,18 @@ async function getPubkeysInPublicConversation(id: string): Promise<Array<string>
   return channels.getPubkeysInPublicConversation(id);
 }
 
-async function searchConversations(query: string): Promise<Array<any>> {
-  const conversations = await channels.searchConversations(query);
-  return conversations;
-}
-
 async function searchMessages(query: string, limit: number): Promise<Array<MessageResultProps>> {
   const messages = (await channels.searchMessages(query, limit)) as Array<MessageResultProps>;
   return _.uniqWith(messages, (left: { id: string }, right: { id: string }) => {
     return left.id === right.id;
   });
+}
+
+async function generateSnippetsForMessages(
+  query: string,
+  messageIds: Array<string>
+): Promise<Record<string, string>> {
+  return channels.generateSnippetsForMessages(query, messageIds);
 }
 
 // Message
@@ -334,6 +336,29 @@ async function getMessagesBySenderAndSentAt(
   if (!messages || !Array.isArray(messages) || !messages.length) {
     return null;
   }
+  // eslint-disable-next-line no-restricted-syntax
+  for (const message of messages) {
+    message.skipTimerInit = true;
+  }
+
+  return makeMessageModels(messages);
+}
+
+async function getMessagesByConvoIdAndSentAt(
+  propsList: Array<{
+    convoId: string;
+    sentAt: number;
+  }>
+): Promise<Array<MessageModel> | null> {
+  const messages: unknown = await channels.getMessagesByConvoIdAndSentAt(propsList);
+
+  if (!messages || !Array.isArray(messages) || !messages.length) {
+    return null;
+  }
+  // eslint-disable-next-line no-restricted-syntax
+  for (const message of messages) {
+    message.skipTimerInit = true;
+  }
 
   return makeMessageModels(messages);
 }
@@ -378,6 +403,10 @@ async function getUnreadCountByConversation(conversationId: string): Promise<num
  * @param conversationId Conversation for messages to retrieve from
  * @param type outgoing/incoming
  */
+async function getOutgoingMessageCountOutsideCommunities(upTo: number): Promise<number> {
+  return channels.getOutgoingMessageCountOutsideCommunities(upTo);
+}
+
 async function getMessageCountByType(
   conversationId: string,
   type?: MessageDirection
@@ -392,22 +421,35 @@ async function getMessagesByConversation(
     returnQuotes = false,
     messageId = null,
   }: { skipTimerInit?: false; returnQuotes?: boolean; messageId: string | null }
-): Promise<{ messages: Array<MessageModel>; quotes: Array<Quote> }> {
-  const { messages, quotes } = await channels.getMessagesByConversation(conversationId, {
-    messageId,
-    returnQuotes,
-  });
+): Promise<
+  FetchMessageSharedResult & {
+    messages: Array<MessageModel>;
+    quotedMessages: Array<MessageModel> | null;
+  }
+> {
+  const { messages, quotedMessages, ...args } = await channels.getMessagesByConversation(
+    conversationId,
+    {
+      messageId,
+      returnQuotes,
+    }
+  );
 
   if (skipTimerInit) {
     // eslint-disable-next-line no-restricted-syntax
     for (const message of messages) {
       message.skipTimerInit = skipTimerInit;
     }
+    // eslint-disable-next-line no-restricted-syntax
+    for (const message of quotedMessages) {
+      message.skipTimerInit = skipTimerInit;
+    }
   }
 
   return {
+    ...args,
     messages: makeMessageModels(messages),
-    quotes,
+    quotedMessages: makeMessageModels(quotedMessages),
   };
 }
 
@@ -422,12 +464,23 @@ async function getMessagesByConversation(
  * @param skipTimerInit  see MessageModel.skipTimerInit
  * @returns the fetched messageModels
  */
-async function getLastMessagesByConversation(
-  conversationId: string,
-  limit: number,
-  skipTimerInit: boolean
-): Promise<Array<MessageModel>> {
-  const messages = await channels.getLastMessagesByConversation(conversationId, limit);
+async function getLastMessagesByConversation({
+  conversationId,
+  limit,
+  skipTimerInit,
+  skipMarkedAsDeleted,
+}: {
+  conversationId: string;
+  limit: number;
+  skipTimerInit: boolean;
+  skipMarkedAsDeleted: boolean;
+}): Promise<Array<MessageModel>> {
+  const messages = await channels.getLastMessagesByConversation({
+    conversationId,
+    limit,
+    skipMarkedAsDeleted,
+  });
+
   if (skipTimerInit) {
     // eslint-disable-next-line no-restricted-syntax
     for (const message of messages) {
@@ -438,12 +491,21 @@ async function getLastMessagesByConversation(
 }
 
 async function getLastMessageIdInConversation(conversationId: string) {
-  const models = await getLastMessagesByConversation(conversationId, 1, true);
+  const models = await getLastMessagesByConversation({
+    conversationId,
+    limit: 1,
+    skipTimerInit: true,
+    skipMarkedAsDeleted: false,
+  });
   return models?.[0]?.id || null;
 }
 
 async function getLastMessageInConversation(conversationId: string) {
-  const messages = await channels.getLastMessagesByConversation(conversationId, 1);
+  const messages = await channels.getLastMessagesByConversation({
+    conversationId,
+    limit: 1,
+    skipTimerInit: true,
+  });
   // eslint-disable-next-line no-restricted-syntax
   for (const message of messages) {
     message.skipTimerInit = true;
@@ -451,14 +513,9 @@ async function getLastMessageInConversation(conversationId: string) {
   return makeMessageModels(messages)?.[0] || null;
 }
 
-async function getOldestMessageInConversation(conversationId: string) {
-  const messages = await channels.getOldestMessageInConversation(conversationId);
-  // eslint-disable-next-line no-restricted-syntax
-  for (const message of messages) {
-    message.skipTimerInit = true;
-  }
-
-  return makeMessageModels(messages)?.[0] || null;
+async function getOldestMessageIdInConversation(conversationId: string) {
+  const messageId = await channels.getOldestMessageIdInConversation(conversationId);
+  return messageId || null;
 }
 
 /**
@@ -504,7 +561,12 @@ async function removeAllMessagesInConversation(conversationId: string): Promise<
     // Yes, we really want the await in the loop. We're deleting 500 at a
     //   time so we don't use too much memory.
     // eslint-disable-next-line no-await-in-loop
-    messages = await getLastMessagesByConversation(conversationId, 1000, false);
+    messages = await getLastMessagesByConversation({
+      conversationId,
+      limit: 1000,
+      skipTimerInit: false,
+      skipMarkedAsDeleted: false,
+    });
     if (!messages.length) {
       return;
     }
@@ -795,8 +857,8 @@ export const Data = {
   removeConversation,
   getAllConversations,
   getPubkeysInPublicConversation,
-  searchConversations,
   searchMessages,
+  generateSnippetsForMessages,
   cleanSeenMessages,
   cleanLastHashes,
   clearLastHashesForConvoId,
@@ -814,6 +876,7 @@ export const Data = {
   getMessageById,
   getMessagesById,
   getMessagesBySenderAndSentAt,
+  getMessagesByConvoIdAndSentAt,
   getMessageByServerId,
   filterAlreadyFetchedOpengroupMessage,
   getUnreadByConversation,
@@ -821,11 +884,12 @@ export const Data = {
   getUnreadCountByConversation,
   markAllAsReadByConversationNoExpiration,
   getMessageCountByType,
+  getOutgoingMessageCountOutsideCommunities,
   getMessagesByConversation,
   getLastMessagesByConversation,
   getLastMessageIdInConversation,
   getLastMessageInConversation,
-  getOldestMessageInConversation,
+  getOldestMessageIdInConversation,
   getMessageCount,
   getFirstUnreadMessageIdInConversation,
   getFirstUnreadMessageWithMention,

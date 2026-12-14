@@ -1,5 +1,4 @@
 import { useSelector } from 'react-redux';
-import useKey from 'react-use/lib/useKey';
 import styled from 'styled-components';
 import { getAppDispatch } from '../../state/dispatch';
 
@@ -10,7 +9,6 @@ import { AUDIO_MP3 } from '../../types/MIME';
 import { Flex } from '../basic/Flex';
 import { Image } from './Image';
 
-import { findAndFormatContact } from '../../models/message';
 import { getAbsoluteAttachmentPath } from '../../types/MessageAttachment';
 import { GoogleChrome } from '../../util';
 import { SessionLucideIconButton } from '../icon/SessionIconButton';
@@ -20,9 +18,11 @@ import { tr } from '../../localization/localeTools';
 import { ContactName } from './ContactName/ContactName';
 import { QuoteText } from './message/message-content/quote/QuoteText';
 import { useSelectedConversationKey } from '../../state/selectors/selectedConversation';
+import { useEscBlurThenHandler } from '../../hooks/useKeyboardShortcut';
+import { useMessageType } from '../../state/selectors';
 
 const QuotedMessageComposition = styled(Flex)`
-  border-top: 1px solid var(--border-color);
+  border-top: var(--default-borders);
 `;
 
 const QuotedMessageCompositionReply = styled(Flex)<{ $hasAttachments: boolean }>`
@@ -48,7 +48,7 @@ const StyledImage = styled.div`
   }
 `;
 
-const StyledText = styled(Flex)`
+const StyledQuotedText = styled(Flex)`
   margin: 0 var(--margins-sm) 0 var(--margins-sm);
   min-width: 0;
   p {
@@ -77,16 +77,18 @@ export const SessionQuotedMessageComposition = () => {
   const { author, attachments, text: quoteText } = quotedMessageProps || {};
 
   const removeQuotedMessage = () => {
+    const cancelPropagation = !!quotedMessageProps?.id;
     dispatch(quoteMessage(undefined));
+    return cancelPropagation;
   };
 
-  useKey('Escape', removeQuotedMessage, undefined, []);
+  useEscBlurThenHandler(removeQuotedMessage);
 
-  if (!author || !quotedMessageProps?.id) {
+  const quotedMessageType = useMessageType(quotedMessageProps?.id);
+
+  if (!author || !quotedMessageProps?.id || !quotedMessageType) {
     return null;
   }
-
-  const contact = findAndFormatContact(author);
 
   const { hasAttachments, firstImageLikeAttachment } = checkHasAttachments(attachments);
   const isImage = Boolean(
@@ -105,15 +107,17 @@ export const SessionQuotedMessageComposition = () => {
     <QuoteText isIncoming={true} text={quoteText} referencedMessageNotFound={true} />
   ) : (
     tr(
-      hasAudioAttachment
-        ? 'audio'
-        : isGenericFile
-          ? 'document'
-          : isVideo
-            ? 'video'
-            : isImage
-              ? 'image'
-              : 'messageErrorOriginal'
+      quotedMessageType === 'community-invitation'
+        ? 'communityInvitation'
+        : hasAudioAttachment
+          ? 'audio'
+          : isGenericFile
+            ? 'document'
+            : isVideo
+              ? 'video'
+              : isImage
+                ? 'image'
+                : 'messageErrorOriginal'
     )
   );
 
@@ -150,20 +154,20 @@ export const SessionQuotedMessageComposition = () => {
             ) : null}
           </StyledImage>
         )}
-        <StyledText
+        <StyledQuotedText
           $container={true}
           $flexDirection="column"
           $justifyContent={'center'}
           $alignItems={'flex-start'}
         >
           <ContactName
-            pubkey={contact.pubkey}
+            pubkey={author}
             conversationId={conversationId}
             contactNameContext="quoted-message-composition"
             style={{ maxWidth: '100%', whiteSpace: 'nowrap' }}
           />
           {subtitleText && <Subtle>{subtitleText}</Subtle>}
-        </StyledText>
+        </StyledQuotedText>
       </QuotedMessageCompositionReply>
 
       <SessionLucideIconButton

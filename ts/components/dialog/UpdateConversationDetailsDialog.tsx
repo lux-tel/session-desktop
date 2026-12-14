@@ -6,6 +6,7 @@ import { getAppDispatch } from '../../state/dispatch';
 
 import {
   useAvatarPath,
+  useAvatarPointer,
   useIsClosedGroup,
   useIsMe,
   useIsPublic,
@@ -66,20 +67,20 @@ function useNameErrorString({
 }) {
   const byteLength = new TextEncoder().encode(newName).length;
   if (isMe) {
-    return !newName
+    return !newName?.trim()
       ? tr('displayNameErrorDescription')
       : byteLength > LIBSESSION_CONSTANTS.CONTACT_MAX_NAME_LENGTH
         ? tr('displayNameErrorDescriptionShorter')
         : '';
   }
   if (isPublic) {
-    return !newName
+    return !newName?.trim()
       ? tr('communityNameEnterPlease')
       : byteLength > LIBSESSION_CONSTANTS.BASE_GROUP_MAX_NAME_LENGTH
         ? tr('updateCommunityInformationEnterShorterName')
         : '';
   }
-  return !newName
+  return !newName?.trim()
     ? tr('groupNameEnterPlease')
     : byteLength > LIBSESSION_CONSTANTS.BASE_GROUP_MAX_NAME_LENGTH
       ? tr('groupNameEnterShorter')
@@ -126,7 +127,7 @@ function useDescriptionErrorString({
 // NOTE: [react-compiler] this has to live here for the hook to be identified as static
 function useUpdateConversationDetailsDialogInternal(convo: ConversationModel) {
   const conversationId = convo.id;
-  const nameOnOpen = convo.getRealSessionUsername();
+  const nameOnOpen = convo.getRealSessionUsername() ?? '';
   const [avatarPointerOnMount, setAvatarPointerOnMount] = useState<string>('');
   const [newName, setNewName] = useState(nameOnOpen);
   const originalGroupDescription = useLibGroupDescription(conversationId);
@@ -166,12 +167,38 @@ function useUpdateConversationDetailsDialogInternal(convo: ConversationModel) {
   };
 }
 
+const useAvatarPointerLocal = useAvatarPointer;
+
+function localisedTitle(partDetail: 'profile' | 'community' | 'group') {
+  // keep those separate to make localised keys search and replace easy
+  return partDetail === 'profile'
+    ? ('updateProfileInformation' as const)
+    : partDetail === 'community'
+      ? ('updateCommunityInformation' as const)
+      : ('updateGroupInformation' as const);
+}
+function localisedNameEnter(partDetail: 'profile' | 'community' | 'group') {
+  // keep those separate to make localised keys search and replace easy
+  return partDetail === 'profile'
+    ? ('displayNameEnter' as const)
+    : partDetail === 'community'
+      ? ('communityNameEnter' as const)
+      : ('groupNameEnter' as const);
+}
+
+function localisedDescriptionEnter(partDetail: 'community' | 'group') {
+  // keep those separate to make localised keys search and replace easy
+  return partDetail === 'community'
+    ? ('communityDescriptionEnter' as const)
+    : ('groupDescriptionEnter' as const);
+}
+
 export function UpdateConversationDetailsDialog(props: WithConvoId) {
   const dispatch = getAppDispatch();
   const { conversationId } = props;
+  const refreshedAvatarPointer = useAvatarPointerLocal(conversationId) ?? '';
   const convo = ConvoHub.use().get(conversationId);
 
-  const refreshedAvatarPointer = convo.getAvatarPointer() || '';
   const {
     isNameChangePending,
     newName,
@@ -201,7 +228,7 @@ export function UpdateConversationDetailsDialog(props: WithConvoId) {
 
     // if we click save, but the only change was an avatar change, we can close the dialog right
     // away (as the avatar was updated as part of of the EditProfilePictureModal)
-    if (noChanges && avatarWasUpdated) {
+    if (!nameOrDescriptionWasUpdated && avatarWasUpdated) {
       closeDialog();
       return;
     }
@@ -272,34 +299,32 @@ export function UpdateConversationDetailsDialog(props: WithConvoId) {
     throw new Error('handleEditProfilePicture is only for communities or ourselves for now');
   }
 
-  const noChanges = newName === nameOnOpen && newDescription === descriptionOnOpen;
+  const nameOrDescriptionWasUpdated =
+    newName !== nameOnOpen || newDescription !== descriptionOnOpen;
   const avatarWasUpdated = avatarPointerOnMount !== refreshedAvatarPointer;
+  const avatarNameOrDescUpdated = nameOrDescriptionWasUpdated || avatarWasUpdated;
 
   const partDetail = isMe ? 'profile' : isPublic ? 'community' : 'group';
-  const partDetailCap = (partDetail.charAt(0).toUpperCase() + partDetail.slice(1)) as Capitalize<
-    typeof partDetail
-  >;
+
+  const canSave = avatarNameOrDescUpdated;
+  const canCancel = !avatarWasUpdated;
 
   return (
     <SessionWrapperModal
       modalId="updateConversationDetailsModal"
-      headerChildren={<ModalBasicHeader title={tr(`update${partDetailCap}Information`)} />}
+      headerChildren={<ModalBasicHeader title={tr(localisedTitle(partDetail))} />}
       onClose={closeDialog}
       buttonChildren={
         <ModalActionsContainer buttonType={SessionButtonType.Simple}>
-          <SessionButton
-            text={tr('save')}
-            onClick={onClickOK}
-            buttonType={SessionButtonType.Simple}
-            disabled={
-              !!errorStringName ||
-              !!errorStringDescription ||
-              isNameChangePending ||
-              !newName?.trim() ||
-              (noChanges && !avatarWasUpdated)
-            }
-          />
-          {!avatarWasUpdated ? (
+          {canSave ? (
+            <SessionButton
+              text={tr('save')}
+              onClick={onClickOK}
+              buttonType={SessionButtonType.Simple}
+              disabled={!!errorStringName || !!errorStringDescription || isNameChangePending}
+            />
+          ) : null}
+          {canCancel ? (
             <SessionButton
               text={tr('cancel')}
               buttonColor={SessionButtonColor.Danger}
@@ -310,6 +335,8 @@ export function UpdateConversationDetailsDialog(props: WithConvoId) {
         </ModalActionsContainer>
       }
     >
+      {/* just some space for the focus-visible outset to be visible */}
+      <SpacerSM />
       {isPublic || isMe ? (
         avatarPath ? (
           <ProfileAvatar
@@ -332,13 +359,14 @@ export function UpdateConversationDetailsDialog(props: WithConvoId) {
         padding="var(--margins-md) var(--margins-sm)"
         inputDataTestId={`update-${partDetail}-info-name-input`}
         onValueChanged={setNewName}
-        placeholder={tr(`${partDetail === 'profile' ? 'display' : partDetail}NameEnter`)}
+        placeholder={tr(localisedNameEnter(partDetail))}
         onEnterPressed={onClickOK}
         errorDataTestId="error-message"
         providedError={errorStringName}
         autoFocus={true}
         required={true}
         tabIndex={0}
+        allowEscapeKeyPassthrough={true}
         buttonEnd={
           <ClearInputButton
             dataTestId={`clear-${partDetail}-info-name-button`}
@@ -358,13 +386,14 @@ export function UpdateConversationDetailsDialog(props: WithConvoId) {
           padding="var(--margins-md) var(--margins-sm)"
           inputDataTestId={`update-${partDetail}-info-description-input`}
           onValueChanged={setNewDescription}
-          placeholder={tr(`${partDetail}DescriptionEnter`)}
+          placeholder={tr(localisedDescriptionEnter(partDetail))}
           errorDataTestId="error-message"
           providedError={errorStringDescription}
           autoFocus={false}
-          tabIndex={1}
+          tabIndex={0}
           required={false}
           singleLine={false}
+          allowEscapeKeyPassthrough={true}
           buttonEnd={
             <ClearInputButton
               dataTestId={`clear-${partDetail}-info-description-button`}

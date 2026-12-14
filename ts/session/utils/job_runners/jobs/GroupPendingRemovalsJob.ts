@@ -1,11 +1,10 @@
 /* eslint-disable no-await-in-loop */
 import { WithGroupPubkey } from 'libsession_util_nodejs';
 import { compact, isEmpty, isNumber } from 'lodash';
-import { v4 } from 'uuid';
 import AbortController from 'abort-controller';
 import { StringUtils } from '../..';
 import { Data } from '../../../../data/data';
-import { deleteMessagesFromSwarmOnly } from '../../../../interactions/conversations/unsendingInteractions';
+import { deleteMessagesFromSwarmAndDeleteOrMarkAsDeleted } from '../../../../interactions/conversations/unsendingInteractions';
 import {
   MetaGroupWrapperActions,
   MultiEncryptWrapperActions,
@@ -39,6 +38,7 @@ import {
 import { groupInfoActions } from '../../../../state/ducks/metaGroups';
 import { DURATION, TTL_DEFAULT } from '../../../constants';
 import { timeoutWithAbort } from '../../Promise';
+import { uuidV4 } from '../../../../util/uuid';
 
 const defaultMsBetweenRetries = 10000;
 const defaultMaxAttempts = 1;
@@ -103,7 +103,7 @@ class GroupPendingRemovalsJob extends PersistedJob<GroupPendingRemovalsPersisted
     >) {
     super({
       jobType: 'GroupPendingRemovalJobType',
-      identifier: identifier || v4(),
+      identifier: identifier || uuidV4(),
       groupPk,
       delayBetweenRetries: defaultMsBetweenRetries,
       maxAttempts: isNumber(maxAttempts) ? maxAttempts : defaultMaxAttempts,
@@ -179,6 +179,7 @@ class GroupPendingRemovalsJob extends PersistedJob<GroupPendingRemovalsPersisted
           messageHashes: [],
           sodium: await getSodiumRenderer(),
           secretKey: group.secretKey,
+          dbMessageIdentifier: uuidV4(),
         });
         storeRequests = await StoreGroupRequestFactory.makeGroupMessageSubRequest(
           [deleteContentMsg],
@@ -226,20 +227,15 @@ class GroupPendingRemovalsJob extends PersistedJob<GroupPendingRemovalsPersisted
 
           const messageHashes = compact(models.map(m => m.getMessageHash()));
 
-          if (messageHashes.length) {
-            await deleteMessagesFromSwarmOnly(messageHashes, groupPk);
-          }
-          for (let index = 0; index < models.length; index++) {
-            const messageModel = models[index];
-            try {
-              // eslint-disable-next-line no-await-in-loop
-              await messageModel.markAsDeleted();
-            } catch (e) {
-              window.log.warn(
-                `GroupPendingRemoval markAsDeleted of ${messageModel.getMessageHash()} failed with`,
-                e.message
-              );
-            }
+          const convo = models?.[0].getConversation();
+          if (convo && messageHashes.length) {
+            await deleteMessagesFromSwarmAndDeleteOrMarkAsDeleted({
+              conversation: convo,
+              messages: models,
+              deletionType: 'markDeletedGlobally',
+              // this job is only used for non visible messages
+              actionContextIsUI: false,
+            });
           }
         }
       } catch (e) {

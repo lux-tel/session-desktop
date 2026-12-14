@@ -36,6 +36,12 @@ export function useAvatarPath(convoId: string | undefined) {
   const convoProps = useConversationPropsById(convoId);
   return convoProps?.avatarPath || null;
 }
+
+export function useAvatarPointer(convoId: string | undefined) {
+  const convoProps = useConversationPropsById(convoId);
+  return convoProps?.avatarPointer || null;
+}
+
 export function useOurAvatarPath() {
   return useAvatarPath(UserUtils.getOurPubKeyStrFromCache());
 }
@@ -211,11 +217,6 @@ export function useIsPublic(convoId?: string) {
   return Boolean(convoProps && convoProps.isPublic);
 }
 
-export function useIsBlocked(convoId?: string) {
-  const convoProps = useConversationPropsById(convoId);
-  return Boolean(convoProps && convoProps.isBlocked);
-}
-
 export function useActiveAt(convoId?: string): number | undefined {
   const convoProps = useConversationPropsById(convoId);
   return convoProps?.activeAt;
@@ -281,6 +282,13 @@ export function useGroupAdmins(convoId?: string) {
   }
 
   return convoProps?.groupAdmins || [];
+}
+
+export function useWeAreLastAdmin(convoId?: string) {
+  const groupAdmins = useGroupAdmins(convoId);
+  const us = useOurPkStrInternal();
+
+  return groupAdmins.length === 1 && groupAdmins?.includes(us);
 }
 
 export function useExpireTimer(convoId?: string) {
@@ -361,6 +369,17 @@ export function useIsOutgoingRequest(convoId?: string) {
   );
 }
 
+function getConversationPropsById(state: StateType, convoId?: string) {
+  if (!convoId) {
+    return null;
+  }
+  const convo = state.conversations.conversationLookup[convoId];
+  if (!convo) {
+    return null;
+  }
+  return convo;
+}
+
 /**
  * Note: NOT to be exported:
  * This selector is too generic and needs to be broken down into individual fields selectors.
@@ -368,16 +387,7 @@ export function useIsOutgoingRequest(convoId?: string) {
  * (check useSortedGroupMembers() as an example)
  */
 function useConversationPropsById(convoId?: string) {
-  return useSelector((state: StateType) => {
-    if (!convoId) {
-      return null;
-    }
-    const convo = state.conversations.conversationLookup[convoId];
-    if (!convo) {
-      return null;
-    }
-    return convo;
-  });
+  return useSelector((state: StateType) => getConversationPropsById(state, convoId));
 }
 
 export function useMessageReactsPropsById(messageId?: string) {
@@ -391,6 +401,11 @@ export function useMessageReactsPropsById(messageId?: string) {
     }
     return messageReactsProps;
   });
+}
+
+export function useMessageSortedReacts(messageId?: string) {
+  const messageReactsProps = useMessageReactsPropsById(messageId);
+  return messageReactsProps?.sortedReacts ? messageReactsProps.sortedReacts : [];
 }
 
 /**
@@ -566,4 +581,13 @@ export function useLastMessageIsLeaveError(convoId?: string) {
     lastMessage?.interactionType === ConversationInteractionType.Leave &&
     lastMessage?.interactionStatus === ConversationInteractionStatus.Error
   );
+}
+
+export function getIsBlocked(state: StateType, convoId?: string) {
+  const convoProps = getConversationPropsById(state, convoId);
+  return Boolean(convoProps && convoProps.isBlocked);
+}
+
+export function useIsBlocked(convoId?: string) {
+  return useSelector((state: StateType) => getIsBlocked(state, convoId));
 }

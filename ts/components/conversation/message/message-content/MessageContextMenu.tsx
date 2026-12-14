@@ -1,50 +1,37 @@
 /* eslint-disable @typescript-eslint/no-misused-promises */
-import { Dispatch, RefObject, useCallback, useEffect, useRef, useState } from 'react';
+import { Dispatch, type KeyboardEvent, type MouseEvent, useRef } from 'react';
 
-import { isNumber } from 'lodash';
-import { ItemParams, Menu, useContextMenu } from 'react-contexify';
-import useClickAway from 'react-use/lib/useClickAway';
-import useMouse from 'react-use/lib/useMouse';
+import { isFinite, isNil, isNumber, isString } from 'lodash';
+import { MenuOnHideCallback, type InternalProps, type MenuOnShowCallback } from 'react-contexify';
 import styled from 'styled-components';
+import { toNumber } from 'lodash/fp';
+import { useSelector } from 'react-redux';
 import { getAppDispatch } from '../../../../state/dispatch';
 import { Data } from '../../../../data/data';
 
-import { MessageInteraction } from '../../../../interactions';
-import { replyToMessage } from '../../../../interactions/conversationInteractions';
 import { MessageRenderingProps } from '../../../../models/messageType';
-import { pushUnblockToSend } from '../../../../session/utils/Toast';
 import {
   openRightPanel,
+  setReactionBarTriggerPosition,
   showMessageInfoView,
-  toggleSelectedMessageId,
 } from '../../../../state/ducks/conversations';
 import {
-  useMessageAttachments,
-  useMessageBody,
-  useMessageDirection,
-  useMessageIsDeletable,
+  useMessageIsControlMessage,
+  useMessageIsDeleted,
+  useMessageIsUnsupported,
   useMessageSender,
   useMessageSenderIsAdmin,
-  useMessageServerTimestamp,
-  useMessageStatus,
-  useMessageTimestamp,
 } from '../../../../state/selectors';
 import {
+  getSelectedCanWrite,
   useSelectedConversationKey,
-  useSelectedIsBlocked,
   useSelectedIsLegacyGroup,
 } from '../../../../state/selectors/selectedConversation';
-import { saveAttachmentToDisk } from '../../../../util/attachment/attachmentsUtil';
-import { Reactions } from '../../../../util/reactions';
 import { SessionContextMenuContainer } from '../../../SessionContextMenuContainer';
-import { SessionEmojiPanel, StyledEmojiPanel } from '../../SessionEmojiPanel';
-import { MessageReactBar } from './MessageReactBar';
 import { CopyAccountIdMenuItem } from '../../../menu/items/CopyAccountId/CopyAccountIdMenuItem';
 import { Localizer } from '../../../basic/Localizer';
-import { ItemWithDataTestId } from '../../../menu/items/MenuItemWithDataTestId';
-import { getMenuAnimation } from '../../../menu/MenuAnimation';
-import { WithMessageId } from '../../../../session/types/with';
-import { DeleteItem } from '../../../menu/items/DeleteMessage/DeleteMessageMenuItem';
+import { Menu, MenuItem } from '../../../menu/items/MenuItem';
+import { WithMessageId, type WithContextMenuId } from '../../../../session/types/with';
 import { RetryItem } from '../../../menu/items/RetrySend/RetrySendMenuItem';
 import { useBanUserCb } from '../../../menuAndSettingsHooks/useBanUser';
 import { useUnbanUserCb } from '../../../menuAndSettingsHooks/useUnbanUser';
@@ -52,42 +39,94 @@ import { tr } from '../../../../localization/localeTools';
 import { sectionActions } from '../../../../state/ducks/section';
 import { useRemoveSenderFromCommunityAdmin } from '../../../menuAndSettingsHooks/useRemoveSenderFromCommunityAdmin';
 import { useAddSenderAsCommunityAdmin } from '../../../menuAndSettingsHooks/useAddSenderAsCommunityAdmin';
+import { showContextMenu } from '../../../../util/contextMenu';
+import { clampNumber } from '../../../../util/maths';
+import { LUCIDE_ICONS_UNICODE } from '../../../icon/lucide';
+import {
+  useMessageCopyCommunityInvitationUrl,
+  useMessageCopyText,
+  useMessageReply,
+  useMessageSaveAttachment,
+} from '../../../../hooks/useMessageInteractions';
+import { SelectMessageMenuItem } from '../../../menu/items/SelectMessage/SelectMessageMenuItem';
+import { DeleteItem } from '../../../menu/items/DeleteMessage/DeleteMessageMenuItem';
+import { messageContextMenuID } from '../../SessionMessagesList';
+import { MessageInteraction } from '../../../../interactions';
+import { useMessageSortedReacts } from '../../../../hooks/useParamSelector';
+import { updateReactListModal } from '../../../../state/ducks/modalDialog';
 
 export type MessageContextMenuSelectorProps = Pick<
   MessageRenderingProps,
-  | 'sender'
-  | 'direction'
-  | 'status'
-  | 'isDeletable'
-  | 'isSenderAdmin'
-  | 'text'
-  | 'serverTimestamp'
-  | 'timestamp'
+  'sender' | 'direction' | 'status' | 'isSenderAdmin' | 'text' | 'serverTimestamp' | 'timestamp'
 >;
 
-type Props = { messageId: string; contextMenuId: string; enableReactions: boolean };
+type Props = WithContextMenuId &
+  Partial<WithMessageId> & {
+    onShow?: MenuOnShowCallback;
+    onHide?: MenuOnHideCallback;
+    onClickCapture?: (e: MouseEvent<HTMLElement>) => void;
+  };
+
+const CONTEXTIFY_MENU_WIDTH_PX = 200;
+const SCREEN_RIGHT_MARGIN_PX = 104;
+
+export type ShowMessageContextMenuParams = {
+  event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>;
+  triggerPosition?: { x: number; y: number };
+};
+
+export function showMessageContextMenu({ event, triggerPosition }: ShowMessageContextMenuParams) {
+  // this is quite dirty but considering that we want the context menu of the message to show on click on the attachment
+  // and the context menu save attachment item to save the right attachment I did not find a better way for now.
+  // NOTE: If you change this, also make sure to update the `saveAttachment()`
+
+  const target = event?.target;
+  const closestAttachmentIndexStr =
+    target instanceof Element
+      ? target.closest('[data-attachmentindex]')?.getAttribute('data-attachmentindex')
+      : undefined;
+
+  const attachmentIndex =
+    isString(closestAttachmentIndexStr) && !isNil(toNumber(closestAttachmentIndexStr))
+      ? toNumber(closestAttachmentIndexStr)
+      : undefined;
+
+  const triggerUrl =
+    target instanceof Element && target?.tagName === 'A' ? target.getAttribute('href') : undefined;
+
+  const MAX_TRIGGER_X = window.innerWidth - CONTEXTIFY_MENU_WIDTH_PX - SCREEN_RIGHT_MARGIN_PX;
+  let _triggerPosition = triggerPosition;
+  if (!_triggerPosition) {
+    if (
+      'clientX' in event &&
+      'clientY' in event &&
+      isNumber(event.clientX) &&
+      isNumber(event.clientY)
+    ) {
+      _triggerPosition = { x: event.clientX, y: event.clientY };
+    } else {
+      throw new Error(
+        '[showMessageContextMenu] when called without a MouseEvent and triggerPosition must be provided'
+      );
+    }
+  }
+
+  // NOTE: contextify seems to have window y overflow avoidance but not window x
+  const position = { x: clampNumber(_triggerPosition.x, 0, MAX_TRIGGER_X), y: _triggerPosition.y };
+
+  showContextMenu({
+    id: messageContextMenuID,
+    event,
+    position,
+    props: {
+      dataAttachmentIndex: attachmentIndex,
+      triggerUrl,
+    },
+  });
+}
 
 const StyledMessageContextMenu = styled.div`
   position: relative;
-
-  .contexify {
-    margin-left: -104px;
-  }
-`;
-
-const StyledEmojiPanelContainer = styled.div<{ x: number; y: number }>`
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 101;
-
-  ${StyledEmojiPanel} {
-    position: absolute;
-    left: ${props => `${props.x}px`};
-    top: ${props => `${props.y}px`};
-  }
 `;
 
 const CommunityAdminActionItems = ({ messageId }: WithMessageId) => {
@@ -116,19 +155,39 @@ const CommunityAdminActionItems = ({ messageId }: WithMessageId) => {
 
   return (
     <>
-      <ItemWithDataTestId onClick={banUserCb}>{tr('banUser')}</ItemWithDataTestId>
-      <ItemWithDataTestId onClick={unbanUserCb}>{tr('banUnbanUser')}</ItemWithDataTestId>
+      <MenuItem
+        onClick={banUserCb}
+        iconType={LUCIDE_ICONS_UNICODE.USER_ROUND_X}
+        isDangerAction={true}
+      >
+        {tr('banUser')}
+      </MenuItem>
+      <MenuItem
+        onClick={unbanUserCb}
+        iconType={LUCIDE_ICONS_UNICODE.USER_ROUND_CHECK}
+        isDangerAction={true}
+      >
+        {tr('banUnbanUser')}
+      </MenuItem>
       {/* only an admin can promote/remove moderators from a community. Another moderator cannot. */}
       {isSenderAdmin ? (
         removeSenderFromCommunityAdminCb ? (
-          <ItemWithDataTestId onClick={removeSenderFromCommunityAdminCb}>
+          <MenuItem
+            onClick={removeSenderFromCommunityAdminCb}
+            iconType="deleteModerator"
+            isDangerAction={true}
+          >
             {tr('adminRemoveAsAdmin')}
-          </ItemWithDataTestId>
+          </MenuItem>
         ) : null
       ) : addSenderAsCommunityAdminCb ? (
-        <ItemWithDataTestId onClick={addSenderAsCommunityAdminCb}>
+        <MenuItem
+          onClick={addSenderAsCommunityAdminCb}
+          iconType="addModerator"
+          isDangerAction={true}
+        >
           {tr('adminPromoteToAdmin')}
-        </ItemWithDataTestId>
+        </MenuItem>
       ) : null}
     </>
   );
@@ -137,8 +196,7 @@ const CommunityAdminActionItems = ({ messageId }: WithMessageId) => {
 export const showMessageInfoOverlay = async ({
   messageId,
   dispatch,
-}: {
-  messageId: string;
+}: WithMessageId & {
   dispatch: Dispatch<any>;
 }) => {
   const found = await Data.getMessageById(messageId);
@@ -156,242 +214,192 @@ export const showMessageInfoOverlay = async ({
   }
 };
 
-export const MessageContextMenu = (props: Props) => {
-  const { messageId, contextMenuId, enableReactions } = props;
+function SaveAttachmentMenuItem({
+  messageId,
+  ...internalProps
+}: { messageId: string } & InternalProps) {
+  const saveAttachment = useMessageSaveAttachment(messageId);
+  const dataAttachmentIndex = internalProps?.propsFromTrigger?.dataAttachmentIndex;
+  const validAttachmentIndex =
+    isNumber(dataAttachmentIndex) && isFinite(dataAttachmentIndex) ? dataAttachmentIndex : null;
+
+  return saveAttachment ? (
+    <MenuItem
+      // those props are needed to tell the menu what part of the message was clicked (body or attachments etc)
+      {...internalProps}
+      onClick={e => saveAttachment(e, validAttachmentIndex)}
+      iconType={LUCIDE_ICONS_UNICODE.ARROW_DOWN_TO_LINE}
+      isDangerAction={false}
+    >
+      {tr('save')}
+    </MenuItem>
+  ) : null;
+}
+
+function MessageInfoMenuItem({ messageId }: WithMessageId) {
   const dispatch = getAppDispatch();
-  const { hideAll } = useContextMenu();
-  const isLegacyGroup = useSelectedIsLegacyGroup();
 
-  const isSelectedBlocked = useSelectedIsBlocked();
-  const convoId = useSelectedConversationKey();
-
-  const direction = useMessageDirection(messageId);
-  const status = useMessageStatus(messageId);
-  const isDeletable = useMessageIsDeletable(messageId);
-  const text = useMessageBody(messageId);
-  const attachments = useMessageAttachments(messageId);
-  const timestamp = useMessageTimestamp(messageId);
-  const serverTimestamp = useMessageServerTimestamp(messageId);
-  const sender = useMessageSender(messageId);
-
-  const isOutgoing = direction === 'outgoing';
-  const isSent = status === 'sent' || status === 'read'; // a read message should be replyable
-
-  const emojiPanelRef = useRef<HTMLDivElement>(null);
-  const [showEmojiPanel, setShowEmojiPanel] = useState(false);
-  // emoji-mart v5.2.2 default dimensions
-  const emojiPanelWidth = 354;
-  const emojiPanelHeight = 435;
-
-  const contextMenuRef = useRef<HTMLDivElement | null>(null);
-  // FIXME: remove as cast
-  const { docX, docY } = useMouse(contextMenuRef as RefObject<Element>);
-  const [mouseX, setMouseX] = useState(0);
-  const [mouseY, setMouseY] = useState(0);
-
-  const onVisibilityChange = useCallback(
-    (isVisible: boolean) => {
-      if (isVisible) {
-        if (showEmojiPanel) {
-          setShowEmojiPanel(false);
-        }
-        window.contextMenuShown = true;
-        return;
-      }
-      // This function will called before the click event
-      // on the message would trigger (and I was unable to
-      // prevent propagation in this case), so use a short timeout
-      setTimeout(() => {
-        window.contextMenuShown = false;
-      }, 100);
-    },
-    [showEmojiPanel]
+  return (
+    <MenuItem
+      onClick={() => {
+        void showMessageInfoOverlay({ messageId, dispatch });
+      }}
+      iconType={LUCIDE_ICONS_UNICODE.INFO}
+      isDangerAction={false}
+    >
+      <Localizer token="info" />
+    </MenuItem>
   );
+}
 
-  const onReply = useCallback(() => {
-    if (isSelectedBlocked) {
-      pushUnblockToSend();
-      return;
-    }
-    void replyToMessage(messageId);
-  }, [isSelectedBlocked, messageId]);
+function CopyBodyMenuItem({ messageId }: WithMessageId) {
+  const copyText = useMessageCopyText(messageId);
 
-  const copyText = useCallback(() => {
-    const selection = window.getSelection();
-    const selectedText = selection?.toString().trim();
-    // Note: we want to allow to copy through the "Copy" menu item the currently selected text, if any.
-    MessageInteraction.copyBodyToClipboard(selectedText || text);
-  }, [text]);
+  return copyText ? (
+    <MenuItem onClick={copyText} iconType={LUCIDE_ICONS_UNICODE.COPY} isDangerAction={false}>
+      {tr('copy')}
+    </MenuItem>
+  ) : null;
+}
 
-  const onSelect = useCallback(() => {
-    dispatch(toggleSelectedMessageId(messageId));
-  }, [dispatch, messageId]);
+/**
+ * This item is only added to the context menu if the event that triggered the context menu was a link.
+ */
+function CopyLinkMenuItem({ ...internalProps }: InternalProps) {
+  return internalProps.propsFromTrigger?.triggerUrl ? (
+    <MenuItem
+      onClick={() => {
+        MessageInteraction.copyBodyToClipboard(internalProps.propsFromTrigger.triggerUrl);
+      }}
+      iconType={LUCIDE_ICONS_UNICODE.COPY}
+      isDangerAction={false}
+    >
+      {tr('urlCopy')}
+    </MenuItem>
+  ) : null;
+}
 
-  const onShowEmoji = () => {
-    hideAll();
-    setMouseX(docX);
-    setMouseY(docY);
-    setShowEmojiPanel(true);
+function CopyCommunityInvitationUrlMenuItem({ messageId }: WithMessageId) {
+  const copyText = useMessageCopyCommunityInvitationUrl(messageId);
+
+  return copyText ? (
+    <MenuItem onClick={copyText} iconType={LUCIDE_ICONS_UNICODE.COPY} isDangerAction={false}>
+      {tr('communityUrlCopy')}
+    </MenuItem>
+  ) : null;
+}
+
+function MessageReplyMenuItem({ messageId }: WithMessageId) {
+  const reply = useMessageReply(messageId);
+  const canWrite = useSelector(getSelectedCanWrite);
+
+  return reply && canWrite ? (
+    <MenuItem onClick={reply} iconType={LUCIDE_ICONS_UNICODE.REPLY} isDangerAction={false}>
+      {tr('reply')}
+    </MenuItem>
+  ) : null;
+}
+
+function ShowReactionsMenuItem({ messageId }: WithMessageId) {
+  const msgReacts = useMessageSortedReacts(messageId);
+  const dispatch = getAppDispatch();
+
+  const onClick = () => {
+    dispatch(
+      updateReactListModal({
+        reaction: msgReacts[0][0],
+        messageId,
+      })
+    );
   };
 
-  const onCloseEmoji = () => {
-    setShowEmojiPanel(false);
-    hideAll();
+  return msgReacts.length ? (
+    <MenuItem onClick={onClick} iconType={LUCIDE_ICONS_UNICODE.SMILE} isDangerAction={false}>
+      {tr('viewReactions')}
+    </MenuItem>
+  ) : null;
+}
+
+export const MessageContextMenu = ({
+  messageId,
+  contextMenuId,
+  onShow,
+  onHide,
+  onClickCapture,
+}: Props) => {
+  const dispatch = getAppDispatch();
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const isLegacyGroup = useSelectedIsLegacyGroup();
+  const convoId = useSelectedConversationKey();
+  const isDeleted = useMessageIsDeleted(messageId);
+  const isUnsupported = useMessageIsUnsupported(messageId);
+  const sender = useMessageSender(messageId);
+  const isControlMessage = useMessageIsControlMessage(messageId);
+
+  const _onShow: MenuOnShowCallback = (_, { x, y }) => {
+    const triggerHeight = contextMenuRef.current?.clientHeight ?? 0;
+    const triggerWidth = contextMenuRef.current?.clientWidth ?? 0;
+
+    // FIXME: there is a bug with react-contexify where the position is just the event position,
+    // it does not include changes to prevent the menu from overflowing the window. This temporary
+    // fix resolves this by mirroring the y-offset adjustment.
+    const yClamped = clampNumber(y, 0, window.innerHeight - triggerHeight);
+
+    const pos = {
+      x,
+      // Changes the x-anchor from the center to the far left
+      offsetX: -triggerWidth / 2,
+      y: yClamped,
+      height: triggerHeight,
+      width: triggerWidth,
+    };
+    dispatch(setReactionBarTriggerPosition(pos));
+    onShow?.(_, { x, y });
   };
 
-  const onEmojiLoseFocus = () => {
-    window.log.debug('closed due to lost focus');
-    onCloseEmoji();
+  const _onHide: MenuOnHideCallback = fromVisible => {
+    onHide?.(fromVisible);
   };
 
-  const onEmojiClick = async (args: any) => {
-    const emoji = args.native ?? args;
-    onCloseEmoji();
-    await Reactions.sendMessageReaction(messageId, emoji);
-  };
-
-  const onEmojiKeyDown = (event: any) => {
-    if (event.key === 'Escape' && showEmojiPanel) {
-      onCloseEmoji();
-    }
-  };
-
-  const saveAttachment = (e: ItemParams) => {
-    // this is quite dirty but considering that we want the context menu of the message to show on click on the attachment
-    // and the context menu save attachment item to save the right attachment I did not find a better way for now.
-    // Note: If you change this, also make sure to update the `handleContextMenu()` in GenericReadableMessage.tsx
-    const targetAttachmentIndex = isNumber(e?.props?.dataAttachmentIndex)
-      ? e.props.dataAttachmentIndex
-      : 0;
-    e.event.stopPropagation();
-    if (!attachments?.length || !convoId || !sender) {
-      return;
-    }
-
-    if (targetAttachmentIndex > attachments.length) {
-      return;
-    }
-    const messageTimestamp = timestamp || serverTimestamp || 0;
-    void saveAttachmentToDisk({
-      attachment: attachments[targetAttachmentIndex],
-      messageTimestamp,
-      messageSender: sender,
-      conversationId: convoId,
-      index: targetAttachmentIndex,
-    });
-  };
-
-  useClickAway(emojiPanelRef, () => {
-    onEmojiLoseFocus();
-  });
-
-  useEffect(() => {
-    if (emojiPanelRef.current) {
-      const { innerWidth: windowWidth, innerHeight: windowHeight } = window;
-
-      if (mouseX + emojiPanelWidth > windowWidth) {
-        let x = mouseX;
-        x = (mouseX + emojiPanelWidth - windowWidth) * 2;
-
-        if (x === mouseX) {
-          return;
-        }
-        setMouseX(mouseX - x);
-      }
-
-      if (mouseY + emojiPanelHeight > windowHeight) {
-        const y = mouseY + emojiPanelHeight * 1.25 - windowHeight;
-
-        if (y === mouseY) {
-          return;
-        }
-        setMouseY(mouseY - y);
-      }
-    }
-  }, [emojiPanelWidth, emojiPanelHeight, mouseX, mouseY]);
-
-  if (!convoId) {
+  if (!convoId || isLegacyGroup) {
     return null;
   }
 
-  if (isLegacyGroup) {
-    return (
-      <StyledMessageContextMenu ref={contextMenuRef}>
-        <SessionContextMenuContainer>
-          <Menu
-            id={contextMenuId}
-            onVisibilityChange={onVisibilityChange}
-            animation={getMenuAnimation()}
-          >
-            {attachments?.length && attachments.every(m => !m.pending && m.path) ? (
-              <ItemWithDataTestId onClick={saveAttachment}>{tr('save')}</ItemWithDataTestId>
-            ) : null}
-            <ItemWithDataTestId onClick={copyText}>{tr('copy')}</ItemWithDataTestId>
-            <ItemWithDataTestId
-              onClick={() => {
-                void showMessageInfoOverlay({ messageId, dispatch });
-              }}
-            >
-              <Localizer token="info" />
-            </ItemWithDataTestId>
-            {sender ? <CopyAccountIdMenuItem pubkey={sender} /> : null}
-          </Menu>
-        </SessionContextMenuContainer>
-      </StyledMessageContextMenu>
-    );
-  }
-
   return (
-    <StyledMessageContextMenu ref={contextMenuRef}>
-      {enableReactions && showEmojiPanel && (
-        <StyledEmojiPanelContainer role="button" x={mouseX} y={mouseY}>
-          <SessionEmojiPanel
-            ref={emojiPanelRef}
-            // eslint-disable-next-line @typescript-eslint/no-misused-promises
-            onEmojiClicked={onEmojiClick}
-            show={showEmojiPanel}
-            isModal={true}
-            onKeyDown={onEmojiKeyDown}
-          />
-        </StyledEmojiPanelContainer>
-      )}
+    <StyledMessageContextMenu>
       <SessionContextMenuContainer>
         <Menu
+          ref={contextMenuRef}
           id={contextMenuId}
-          onVisibilityChange={onVisibilityChange}
-          animation={getMenuAnimation()}
+          onShow={_onShow}
+          onHide={_onHide}
+          onClickCapture={onClickCapture}
+          onContextMenuCapture={onClickCapture}
+          viewportMargin={12}
         >
-          {enableReactions && (
-            // eslint-disable-next-line @typescript-eslint/no-misused-promises
-            <MessageReactBar
-              action={onEmojiClick}
-              additionalAction={onShowEmoji}
-              messageId={messageId}
-            />
+          {!messageId ? null : isUnsupported ? (
+            <DeleteItem messageId={messageId} />
+          ) : isDeleted || isControlMessage ? (
+            <>
+              <SelectMessageMenuItem messageId={messageId} />
+              <DeleteItem messageId={messageId} />
+            </>
+          ) : (
+            <>
+              <RetryItem messageId={messageId} />
+              <SaveAttachmentMenuItem messageId={messageId} />
+              <MessageReplyMenuItem messageId={messageId} />
+              <CopyBodyMenuItem messageId={messageId} />
+              <CopyLinkMenuItem />
+              <CopyCommunityInvitationUrlMenuItem messageId={messageId} />
+              <MessageInfoMenuItem messageId={messageId} />
+              <ShowReactionsMenuItem messageId={messageId} />
+              <SelectMessageMenuItem messageId={messageId} />
+              <CopyAccountIdMenuItem pubkey={sender} messageId={messageId} />
+              <DeleteItem messageId={messageId} />
+              <CommunityAdminActionItems messageId={messageId} />
+            </>
           )}
-          {attachments?.length && attachments.every(m => !m.pending && m.path) ? (
-            <ItemWithDataTestId onClick={saveAttachment}>{tr('save')}</ItemWithDataTestId>
-          ) : null}
-          <ItemWithDataTestId onClick={copyText}>{tr('copy')}</ItemWithDataTestId>
-          {(isSent || !isOutgoing) && (
-            <ItemWithDataTestId onClick={onReply}>{tr('reply')}</ItemWithDataTestId>
-          )}
-          <ItemWithDataTestId
-            onClick={() => {
-              void showMessageInfoOverlay({ messageId, dispatch });
-            }}
-          >
-            <Localizer token="info" />
-          </ItemWithDataTestId>
-          {sender ? <CopyAccountIdMenuItem pubkey={sender} /> : null}
-          <RetryItem messageId={messageId} />
-          {isDeletable ? (
-            <ItemWithDataTestId onClick={onSelect}>
-              <Localizer token="select" />
-            </ItemWithDataTestId>
-          ) : null}
-          <DeleteItem messageId={messageId} />
-          <CommunityAdminActionItems messageId={messageId} />
         </Menu>
       </SessionContextMenuContainer>
     </StyledMessageContextMenu>

@@ -104,7 +104,7 @@ async function insertConvoFromDBIntoWrapperAndRefresh(convoId: string): Promise<
         const toSet = {
           forcedUnread: isForcedUnread,
           lastReadTsMs: lastReadMessageTimestamp,
-          proGenIndexHashB64: proDetails?.proGenIndexHashB64 || null,
+          proRevocationTagB64: proDetails?.proRevocationTagB64 || null,
           proExpiryTsMs: proDetails?.proExpiryTsMs || null,
         };
         await ConvoInfoVolatileWrapperActions.set1o1(convoId, toSet);
@@ -207,6 +207,7 @@ async function refreshConvoVolatileCached(
     switch (convoType) {
       case '1o1':
         const fromWrapper1o1 = await ConvoInfoVolatileWrapperActions.get1o1(convoId);
+
         if (fromWrapper1o1) {
           mapped1o1WrapperValues.set(convoId, fromWrapper1o1);
         }

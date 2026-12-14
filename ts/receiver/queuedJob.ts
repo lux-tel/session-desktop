@@ -1,34 +1,65 @@
+import type Long from 'long';
 import _, { isEmpty, isNumber, toNumber } from 'lodash';
 import { queueAttachmentDownloads } from './attachments';
 import { Data } from '../data/data';
 import { ConversationModel } from '../models/conversation';
 import { MessageModel } from '../models/message';
 import { ConvoHub } from '../session/conversations';
-import { Quote, type BaseDecodedEnvelope, type SwarmDecodedEnvelope } from './types';
+import { type BaseDecodedEnvelope, type SwarmDecodedEnvelope } from './types';
 import { MessageDirection } from '../models/messageType';
+import { READ_MESSAGE_STATE } from '../models/conversationAttributes';
 import { ConversationTypeEnum } from '../models/types';
 import { SignalService } from '../protobuf';
 import { DisappearingMessages } from '../session/disappearing_messages';
 import { PubKey } from '../session/types';
 import { UserUtils } from '../session/utils';
-import {
-  MessageModelPropsWithoutConvoProps,
-  lookupQuote,
-  pushQuotedMessageDetails,
-} from '../state/ducks/conversations';
+import { lookupQuoteInStore, pushQuotedMessageDetails } from '../state/ducks/conversations';
 import { selectMemberInviteSentOutsideRedux } from '../state/selectors/groups';
 import { LinkPreviews } from '../util/linkPreviews';
 import { GroupV2Receiver } from './groupv2/handleGroupV2Message';
-import { Constants } from '../session';
+import LIBSESSION_CONSTANTS from '../session/utils/libsession/libsession_constants';
 import { longOrNumberToNumber } from '../types/long/longOrNumberToNumber';
 import { getHideMessageRequestBannerOutsideRedux } from '../state/selectors/settings';
 import { showMessageRequestBannerOutsideRedux } from '../state/ducks/settings';
 import { getFeatureFlag } from '../state/ducks/types/releasedFeaturesReduxTypes';
+import type { StateType } from '../state/reducer';
+import { isUsFromCache } from '../session/utils/User';
+import { isUsAnySogsFromCache } from '../session/apis/open_group_api/sogsv3/knownBlindedkeys';
 
-function isMessageModel(
-  msg: MessageModel | MessageModelPropsWithoutConvoProps
-): msg is MessageModel {
-  return (msg as MessageModel).get !== undefined;
+export async function pushQuotedMessageToStoreIfNeeded(quoteDetails: {
+  id: Long | number;
+  author: string;
+}) {
+  const idNumber = longOrNumberToNumber(quoteDetails.id);
+  const { foundProps } = lookupQuoteInStore({
+    timestamp: idNumber,
+    quotedMessagesInStore:
+      (window.inboxStore?.getState() as StateType)?.conversations.quotedMessages || [],
+  });
+  if (foundProps) {
+    return foundProps;
+  }
+  // If the quote is not found in memory, we try to find it in the DB
+  // We always look for the quote by sentAt timestamp, for opengroups, closed groups and session chats
+  // this will return an array of sent messages by id that we have locally.
+  const quotedMessagesCollection = await Data.getMessagesBySenderAndSentAt([
+    {
+      timestamp: idNumber,
+      source: quoteDetails.author,
+    },
+  ]);
+
+  const first = quotedMessagesCollection?.at(0);
+  const foundPropsOrLookedUp = first?.getMessageModelProps();
+
+  if (foundPropsOrLookedUp) {
+    window?.log?.info(`Found quoted message id: ${idNumber}`);
+    window.inboxStore?.dispatch(pushQuotedMessageDetails(foundPropsOrLookedUp));
+  } else {
+    window?.log?.info(`We did not found quoted message ${idNumber}.`);
+  }
+
+  return foundPropsOrLookedUp;
 }
 
 /**
@@ -44,56 +75,18 @@ async function copyFromQuotedMessage(
   }
   const { id: quoteId, author } = quote;
 
-  const quoteLocal: Quote = {
-    attachments: null,
-    author,
-    id: longOrNumberToNumber(quoteId),
-    text: null,
-    referencedMessageNotFound: false,
+  const quoteLocal = {
+    timestamp: longOrNumberToNumber(quoteId),
+    author:
+      isUsFromCache(author) || isUsAnySogsFromCache(author)
+        ? UserUtils.getOurPubKeyStrFromCache()
+        : author,
   };
+  const foundPropsOrLookedUp = await pushQuotedMessageToStoreIfNeeded(quote);
 
-  const id = longOrNumberToNumber(quoteId);
-
-  // First we try to look for the quote in memory
-  const stateConversations = window.inboxStore?.getState().conversations;
-  const { messages, quotes } = stateConversations;
-  let quotedMessage: MessageModelPropsWithoutConvoProps | MessageModel | undefined = lookupQuote(
-    quotes,
-    messages,
-    id,
-    quote.author
-  );
-
-  // If the quote is not found in memory, we try to find it in the DB
-  if (!quotedMessage) {
-    // We always look for the quote by sentAt timestamp, for opengroups, closed groups and session chats
-    // this will return an array of sent messages by id that we have locally.
-    const quotedMessagesCollection = await Data.getMessagesBySenderAndSentAt([
-      {
-        timestamp: id,
-        source: quote.author,
-      },
-    ]);
-
-    if (quotedMessagesCollection?.length) {
-      quotedMessage = quotedMessagesCollection.at(0);
-    }
-  }
-
-  if (!quotedMessage) {
-    window?.log?.warn(`We did not found quoted message ${id} with author ${author}.`);
-    quoteLocal.referencedMessageNotFound = true;
+  if (!foundPropsOrLookedUp) {
     msg.setQuote(quoteLocal);
     return;
-  }
-
-  window?.log?.info(`Found quoted message id: ${id}`);
-  quoteLocal.referencedMessageNotFound = false;
-
-  if (isMessageModel(quotedMessage)) {
-    window.inboxStore?.dispatch(pushQuotedMessageDetails(quotedMessage.getMessageModelProps()));
-  } else {
-    window.inboxStore?.dispatch(pushQuotedMessageDetails(quotedMessage));
   }
 
   msg.setQuote(quoteLocal);
@@ -106,7 +99,12 @@ function handleLinkPreviews(messageBody: string, messagePreview: any, message: M
   const urls = LinkPreviews.findLinks(messageBody);
   const incomingPreview = messagePreview || [];
   const preview = incomingPreview
-    .filter((item: any) => (item.image || item.title) && urls.includes(item.url))
+    .filter(
+      (item: any) =>
+        (item.image || item.title) &&
+        urls.includes(item.url) &&
+        LinkPreviews.isLinkSafeToOpen(item.url)
+    )
     .map((p: any) => ({
       ...p,
       pending: true,
@@ -127,7 +125,7 @@ export type RegularMessageType = Pick<
   | 'attachments'
   | 'body'
   | 'flags'
-  | 'openGroupInvitation'
+  | 'communityInvitation'
   | 'quote'
   | 'preview'
   | 'reaction'
@@ -148,7 +146,7 @@ export function toRegularMessage(rawDataMessage: SignalService.DataMessage): Reg
       'body',
       'flags',
       'profileKey',
-      'openGroupInvitation',
+      'communityInvitation',
       'quote',
       'profile',
       'blocksCommunityMessageRequests',
@@ -228,22 +226,36 @@ async function handleRegularMessage(
   // this does not trigger a UI update nor write to the db
   await copyFromQuotedMessage(message, rawDataMessage.quote);
 
-  if (rawDataMessage.openGroupInvitation) {
-    message.set({ groupInvitation: rawDataMessage.openGroupInvitation });
+  if (
+    rawDataMessage.communityInvitation &&
+    rawDataMessage.communityInvitation.url &&
+    rawDataMessage.communityInvitation.name
+  ) {
+    message.setCommunityInvitation(rawDataMessage.communityInvitation);
   }
 
   handleLinkPreviews(rawDataMessage.body, rawDataMessage.preview, message);
 
+  // Sized from the proof THIS message carried, not from what we had stored for its sender. The stored
+  // record is only ever refreshed by a message that also carries a profile block
+  // (buildPrivateProfileChangeFromSwarmDataMessage returns null without one), so sizing from it made the
+  // limit depend on the profile rather than on the proof: a first message from a newly-Pro sender, or any
+  // message sent without a profile, would be cut against a record that had never heard of their proof.
+  // iOS and Android both read the arriving proof here.
+  //
+  // Our own synced messages keep reading our own access instead: that path resolves through our config
+  // rather than a contact record, so it never had the coupling this removes.
+  const senderIsProForThisMessage = sendingDeviceConversation.isMe()
+    ? sendingDeviceConversation.hasValidCurrentProProof()
+    : decodedEnvelope.proProofEntitlesFeaturesNow();
+
   // NOTE: The truncation value must be the Pro count so when Pro is released older clients wont truncate pro messages.
   const maxChars =
-    !getFeatureFlag('proAvailable') || sendingDeviceConversation.hasValidCurrentProProof()
-      ? Constants.CONVERSATION.MAX_MESSAGE_CHAR_COUNT_PRO
-      : Constants.CONVERSATION.MAX_MESSAGE_CHAR_COUNT_STANDARD;
+    !getFeatureFlag('proAvailable') || senderIsProForThisMessage
+      ? LIBSESSION_CONSTANTS.MESSAGE_CHARACTER_LIMIT_PRO
+      : LIBSESSION_CONSTANTS.MESSAGE_CHARACTER_LIMIT_STANDARD;
 
-  const body =
-    rawDataMessage.body.length > maxChars
-      ? rawDataMessage.body.slice(0, maxChars)
-      : rawDataMessage.body;
+  const body = [...rawDataMessage.body].slice(0, maxChars).join('');
 
   message.set({
     // quote: rawDataMessage.quote, // do not do this copy here, it must be done only in copyFromQuotedMessage()
@@ -290,8 +302,15 @@ async function handleRegularMessage(
         : null
     );
 
-    // a new message was received for that conversation. If it was not it should not be hidden anymore
-    await conversation.unhideIfNeeded(false);
+    // A conversation is resurfaced by someone else messaging you. A copy of our own message, synced
+    // from another of our devices, arrives here the same way but is not that — nobody has contacted
+    // us — so a conversation we hid stays hidden.
+    //
+    // Keyed on the sender rather than on the conversation: Note to Self is where our own messages
+    // always land, but they can sync into any conversation, and the question is who sent it.
+    if (!isUsFromCache(decodedEnvelope.getAuthor())) {
+      await conversation.unhideIfNeeded(false);
+    }
   }
 
   // we just received a message from that user so we reset the typing indicator for this convo
@@ -434,6 +453,10 @@ export async function handleMessageJob(
 
     await processProDetailsForMsg({ sendingDeviceConversation, messageModel, decodedEnvelope });
 
+    if (decodedEnvelope.replayedPlaceholder?.wasRead) {
+      messageModel.set({ unread: READ_MESSAGE_STATE.read });
+    }
+
     // save the message model to the db and then save the messageId generated to our in-memory copy
     const id = await messageModel.commit();
     messageModel.setId(id);
@@ -456,7 +479,8 @@ export async function handleMessageJob(
     void queueAttachmentDownloads(messageModel, conversation);
 
     await markConvoAsReadIfOutgoingMessage(conversation, messageModel);
-    if (messageModel.get('unread')) {
+    // a replayed message is old, so it never notifies
+    if (messageModel.get('unread') && !decodedEnvelope.replayedPlaceholder) {
       conversation.throttledNotify(messageModel);
     }
   } catch (error) {

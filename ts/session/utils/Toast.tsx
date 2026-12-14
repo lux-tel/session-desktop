@@ -58,11 +58,7 @@ export function pushFileSizeErrorAsByte() {
   pushToastError('fileSizeWarning', tStripped('attachmentsErrorSize'));
 }
 
-export function pushMultipleNonImageError() {
-  pushToastError('attachmentsErrorTypes', tStripped('attachmentsErrorTypes'));
-}
-
-export function pushCannotMixError() {
+export function pushAttachmentsErrorTypes() {
   pushToastError('attachmentsErrorTypes', tStripped('attachmentsErrorTypes'));
 }
 
@@ -167,12 +163,12 @@ export function pushYouLeftTheGroup() {
   pushToastError('youLeftTheGroup', tStripped('groupMemberYouLeft'));
 }
 
-export function someDeletionsFailed(count: number) {
-  pushToastWarning('deletionError', tStripped('deleteMessageFailed', { count }));
-}
-
 export function pushDeleted(count: number) {
   pushToastSuccess('deleted', tStripped('deleteMessageDeleted', { count }));
+}
+
+export function pushFailedToDelete(count: number) {
+  pushToastWarning('failedToDelete', tStripped('deleteMessageFailed', { count }));
 }
 
 export function pushCannotRemoveGroupAdmin() {
@@ -263,4 +259,8 @@ export function pushNoMediaUntilApproved() {
 
 export function pushRateLimitHitReactions() {
   pushToastInfo('reactRateLimit', tStripped('emojiReactsCoolDown'));
+}
+
+export function pushGenericError() {
+  pushToastError('errorGeneric', tStripped('errorGeneric'));
 }

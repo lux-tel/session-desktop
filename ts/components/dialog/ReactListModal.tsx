@@ -21,6 +21,7 @@ import { MessageReactions } from '../conversation/message/message-content/Messag
 import { Localizer } from '../basic/Localizer';
 import { LUCIDE_ICONS_UNICODE } from '../icon/lucide';
 import { SessionLucideIconButton } from '../icon/SessionIconButton';
+import { StyledSessionIconButton } from '../icon/SessionIconButtonStyled';
 import { SessionWrapperModal } from '../SessionWrapperModal';
 import { tr } from '../../localization/localeTools';
 import { useWeAreCommunityAdminOrModerator } from '../../state/selectors/conversations';
@@ -31,10 +32,11 @@ const StyledReactListContainer = styled(Flex)`
 
 const StyledReactionsContainer = styled.div`
   background-color: var(--modal-background-content-color);
-  border-bottom: 1px solid var(--border-color);
+  border-bottom: var(--default-borders);
   width: 100%;
   overflow-x: auto;
-  padding: 12px 8px 0;
+  // the reactions row adds its own 4px, so the first pill lines up with the senders below
+  padding: 12px 12px 0;
 `;
 
 const StyledSendersContainer = styled(Flex)`
@@ -54,20 +56,21 @@ const StyledContactContainer = styled.span`
 
 const StyledReactionBar = styled(Flex)`
   width: 100%;
-  margin: 12px 0 20px 4px;
+  margin: 12px 0 20px;
+  font-family: var(--font-default);
 
   p {
     color: var(--text-secondary-color);
     margin: 0;
 
     span:nth-child(1) {
-      margin: 0 8px;
+      margin-inline-end: 8px;
       color: var(--text-primary-color);
       white-space: nowrap;
     }
 
     span:nth-child(2) {
-      margin-right: 8px;
+      margin-inline-end: 8px;
     }
   }
 
@@ -84,6 +87,11 @@ const StyledReactionSender = styled(Flex)`
   .module-conversation__user__profile-name {
     color: var(--text-primary-color);
     font-weight: normal;
+  }
+
+  ${StyledSessionIconButton} {
+    // Lucide's X glyph is inset in its box; this puts the glyph on the list's edge
+    margin-inline-end: calc(-1 * var(--margins-xs));
   }
 `;
 
@@ -165,11 +173,7 @@ const StyledCountText = styled.p`
 const CountText = ({ count, emoji }: { count: number; emoji: string }) => {
   return (
     <StyledCountText>
-      <Localizer
-        token="emojiReactsCountOthers"
-        count={count - Reactions.SOGSReactorsFetchCount}
-        emoji={emoji}
-      />
+      <Localizer token="emojiReactsCountOthers" count={count} emoji={emoji} />
     </StyledCountText>
   );
 };
@@ -218,6 +222,15 @@ export const ReactListModal = (props: Props) => {
     return (reactions && Object.fromEntries(reactions)) || {};
   }, [reactions]);
   const reactionsCount = reactionsMap[currentReact]?.count;
+
+  if (
+    !reactionsMap?.[currentReact] &&
+    reactions?.length &&
+    reactions[0][0] &&
+    currentReact !== reactions[0][0]
+  ) {
+    setCurrentReact(reactions[0][0]);
+  }
 
   // TODO we should break down this useEffect, it is hard to read.
   useEffect(() => {
@@ -302,7 +315,13 @@ export const ReactListModal = (props: Props) => {
     );
   };
   return (
-    <SessionWrapperModal onClose={handleClose} headerChildren={null} modalId="reactListModal">
+    <SessionWrapperModal
+      onClose={handleClose}
+      headerChildren={null}
+      modalId="reactListModal"
+      // the senders list scrolls itself, the body gutter would only widen the right side
+      removeScrollbarGutter={true}
+    >
       <StyledReactListContainer
         $container={true}
         $flexDirection={'column'}
@@ -314,7 +333,7 @@ export const ReactListModal = (props: Props) => {
             hasReactLimit={false}
             inModal={true}
             onSelected={handleSelectedReaction}
-            onClick={handleReactionClick}
+            onEmojiClick={handleReactionClick}
             noAvatar={true}
           />
         </StyledReactionsContainer>
@@ -333,12 +352,12 @@ export const ReactListModal = (props: Props) => {
                 <span role={'img'} aria-label={reactAriaLabel}>
                   {currentReact}
                 </span>
-                {reactionsMap[currentReact].count && (
+                {reactionsMap?.[currentReact]?.count ? (
                   <>
                     <span>&#8226;</span>
                     <span>{reactionsMap[currentReact].count}</span>
                   </>
-                )}
+                ) : null}
               </p>
               {weAreCommunityAdminOrModerator && (
                 <SessionButton
@@ -358,8 +377,8 @@ export const ReactListModal = (props: Props) => {
                 conversationId={selectedConvoKey}
               />
             )}
-            {isPublic && currentReact && count && count > Reactions.SOGSReactorsFetchCount && (
-              <CountText count={count} emoji={currentReact} />
+            {isPublic && currentReact && count && count > senders.length && (
+              <CountText count={count - senders.length} emoji={currentReact} />
             )}
           </StyledSendersContainer>
         ) : (

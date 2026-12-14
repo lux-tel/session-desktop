@@ -30,6 +30,7 @@ declare global {
     onTryPassword: (pw: string) => Promise<void>; // only set on the main window
     restart: () => void;
     getSeedNodeList: () => Array<string> | undefined;
+    isDatabaseKeySealed: () => boolean;
     setPassword: (
       newPassword: string | null,
       oldPassword: string | null
@@ -58,9 +59,16 @@ declare global {
     getMediaPermissions: () => boolean;
     nodeSetImmediate: any;
 
+    showSaveFilePicker: (args: {
+      suggestedName?: string;
+      startIn?: string;
+      id?: string;
+    }) => Promise<FileSystemFileHandle>;
+
     getTitle: () => string;
     getAppInstance: () => string;
     getCommitHash: () => string | undefined;
+    getGiphyApiKey: () => string | undefined;
     getVersion: () => string;
     getOSRelease: () => string;
     saveLog: () => void;

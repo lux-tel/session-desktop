@@ -1,3 +1,4 @@
+import type { SessionDataTestId } from 'react';
 import styled from 'styled-components';
 import { MessageFrom } from '.';
 import {
@@ -35,7 +36,6 @@ import { Localizer } from '../../../../../basic/Localizer';
 import { LucideIcon } from '../../../../../icon/LucideIcon';
 import { LUCIDE_ICONS_UNICODE } from '../../../../../icon/lucide';
 import { useProBadgeOnClickCb } from '../../../../../menuAndSettingsHooks/useProBadgeOnClickCb';
-import { useCurrentUserHasPro } from '../../../../../../hooks/useHasPro';
 import { ProIconButton } from '../../../../../buttons/ProButton';
 import { assertUnreachable } from '../../../../../../types/sqlSharedTypes';
 import { ProMessageFeature } from '../../../../../../models/proMessageFeature';
@@ -78,7 +78,7 @@ export const LabelWithInfo = (props: LabelWithInfoProps) => {
           <CopyToClipboardIcon
             iconSize={'small'}
             copyContent={props.info}
-            margin={'0 0 0 var(--margins-xs)'}
+            margin={'var(--margins-xs) 0 0 var(--margins-xs)'}
             buttonColor={SessionButtonColor.TextPrimary}
           />
         ) : null}
@@ -100,34 +100,38 @@ const DebugMessageInfo = ({ messageId }: { messageId: string }) => {
   const serverTimestamp = useMessageServerTimestamp(messageId);
   const message = useMessageBody(messageId);
 
+  const codepointCount = [...(message ?? '')].length;
+
   if (!isDevProd()) {
     return null;
   }
   // Note: the strings here are hardcoded because we do not share them with other platforms through crowdin
   return (
     <>
-      {convoId ? <LabelWithInfo label={`Conversation ID:`} info={convoId} /> : null}
-      {messageHash ? <LabelWithInfo label={`Message Hash:`} info={messageHash} /> : null}
-      {serverId ? <LabelWithInfo label={`Server ID:`} info={`${serverId}`} /> : null}
-      {timestamp ? <LabelWithInfo label={`Timestamp:`} info={String(timestamp)} /> : null}
+      {convoId ? <LabelWithInfo label={tr('conversationIdDev')} info={convoId} /> : null}
+      {messageHash ? <LabelWithInfo label={tr('messageHashDev')} info={messageHash} /> : null}
+      {serverId ? <LabelWithInfo label={tr('serverIdDev')} info={`${serverId}`} /> : null}
+      {timestamp ? <LabelWithInfo label={tr('timestampDev')} info={String(timestamp)} /> : null}
       {serverTimestamp ? (
-        <LabelWithInfo label={`Server Timestamp:`} info={String(serverTimestamp)} />
+        <LabelWithInfo label={tr('serverTimestampDev')} info={String(serverTimestamp)} />
       ) : null}
-      {expirationType ? <LabelWithInfo label={`Expiration Type:`} info={expirationType} /> : null}
+      {expirationType ? (
+        <LabelWithInfo label={tr('expirationTypeDev')} info={expirationType} />
+      ) : null}
       {expirationDurationMs ? (
         <LabelWithInfo
-          label={`Expiration Duration:`}
+          label={tr('expirationDurationDev')}
           info={formatTimeDurationMs(Math.floor(expirationDurationMs))}
         />
       ) : null}
       {expirationTimestamp ? (
         <LabelWithInfo
-          label={`Disappears:`}
+          label={tr('disappearsDev')}
           info={formatTimeDistanceToNow(Math.floor(expirationTimestamp / 1000))}
         />
       ) : null}
       {message ? (
-        <LabelWithInfo label={'Characters:'} info={formatNumber(message.length ?? 0)} />
+        <LabelWithInfo label={tr('codePointsDev')} info={formatNumber(codepointCount)} />
       ) : null}
     </>
   );
@@ -173,14 +177,36 @@ function proFeatureToTrKey(proFeature: ProMessageFeature) {
   }
 }
 
-function ProMessageFeaturesDetails({ messageId }: { messageId: string }) {
-  const currentUserHasPro = useCurrentUserHasPro();
+/**
+ * The test id of a feature row.
+ *
+ * A cross-platform contract, not a local convention: Android and iOS tag the same rows with these
+ * exact strings, so one Appium locator serves all three clients.
+ */
+function proFeatureToTestId(proFeature: ProMessageFeature): SessionDataTestId {
+  switch (proFeature) {
+    case ProMessageFeature.PRO_BADGE:
+      return 'pro-message-feature-badges';
+    case ProMessageFeature.PRO_INCREASED_MESSAGE_LENGTH:
+      return 'pro-message-feature-longer-messages';
+    case ProMessageFeature.PRO_ANIMATED_DISPLAY_PICTURE:
+      return 'pro-message-feature-animated-display-picture';
+    default:
+      assertUnreachable(proFeature, 'proFeatureToTestId: unknown case');
+      throw new Error('unreachable');
+  }
+}
 
+function ProMessageFeaturesDetails({ messageId }: { messageId: string }) {
+  // DISPLAY, not ACCESS: this only decides whether tapping someone else's badge invites us to buy
+  // Pro. The gate reads ACCESS; the thing that explains or sells the gate reads DISPLAY, so a user
+  // whose plan reads active is never upsold — and one in the overhang, whose plan has lapsed while
+  // the proof still works, is.
   const messageSentWithProFeat = useMessageSentWithProFeatures(messageId);
 
   const showPro = useProBadgeOnClickCb({
     context: 'message-info-sent-with-pro',
-    args: { messageSentWithProFeat, currentUserHasPro },
+    args: { messageSentWithProFeat },
   });
 
   if (!showPro.show || !messageSentWithProFeat?.length) {
@@ -207,7 +233,7 @@ function ProMessageFeaturesDetails({ messageId }: { messageId: string }) {
       </StyledProDescription>
       <StyledProFeaturesContainer>
         {messageSentWithProFeat.map(feature => (
-          <StyledProFeatureRow key={feature}>
+          <StyledProFeatureRow key={feature} data-testid={proFeatureToTestId(feature)}>
             <LucideIcon
               unicode={LUCIDE_ICONS_UNICODE.CIRCLE_CHECK}
               iconSize="medium"

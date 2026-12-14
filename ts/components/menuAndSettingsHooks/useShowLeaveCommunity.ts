@@ -1,10 +1,8 @@
 import { getAppDispatch } from '../../state/dispatch';
 import { useConversationUsernameWithFallback, useIsPublic } from '../../hooks/useParamSelector';
-import { tr } from '../../localization/localeTools';
 import { ConvoHub } from '../../session/conversations';
 import { updateConfirmModal, updateConversationSettingsModal } from '../../state/ducks/modalDialog';
 import { SessionButtonColor } from '../basic/SessionButton';
-import { leaveGroupOrCommunityByConvoId } from '../../interactions/conversationInteractions';
 
 export function useShowLeaveCommunityCb(conversationId?: string) {
   const isPublic = useIsPublic(conversationId);
@@ -16,23 +14,12 @@ export function useShowLeaveCommunityCb(conversationId?: string) {
   }
 
   return () => {
-    const conversation = ConvoHub.use().get(conversationId);
-
-    if (!conversation.isOpenGroupV2()) {
-      throw new Error('showLeaveCommunityByConvoId() called with a non public convo.');
-    }
-
     const onClickClose = () => {
       dispatch(updateConfirmModal(null));
     };
 
     const onClickOk = async () => {
-      await leaveGroupOrCommunityByConvoId({
-        conversationId,
-        isPublic: true,
-        sendLeaveMessage: false,
-        onClickClose,
-      });
+      await ConvoHub.use().deleteCommunity(conversationId);
       // The conversation was just removed, we need to remove the settings modal about it
       // so the modal doesn't appear empty.
       dispatch(updateConversationSettingsModal(null));
@@ -40,10 +27,10 @@ export function useShowLeaveCommunityCb(conversationId?: string) {
 
     dispatch(
       updateConfirmModal({
-        title: tr('communityLeave'),
+        title: { token: 'communityLeave' },
         i18nMessage: { token: 'groupLeaveDescription', group_name: username ?? '' },
         onClickOk,
-        okText: tr('leave'),
+        okText: { token: 'leave' },
         okTheme: SessionButtonColor.Danger,
         onClickClose,
         conversationId,

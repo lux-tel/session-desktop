@@ -1,6 +1,7 @@
 import { ipcRenderer } from 'electron';
 import { channels } from './channels';
 import { ConfigDumpData } from './configDump/configDump';
+import { UnsupportedMessageData } from './unsupportedMessage/unsupportedMessage';
 
 const channelsToMakeForOpengroupV2 = [
   'getAllV2OpenGroupRooms',
@@ -10,6 +11,8 @@ const channelsToMakeForOpengroupV2 = [
 ];
 
 const channelsToMakeForConfigDumps = [...Object.keys(ConfigDumpData)];
+
+const channelsToMakeForUnsupportedMessages = [...Object.keys(UnsupportedMessageData)];
 
 const channelsToMake = new Set([
   'shutdown',
@@ -32,8 +35,8 @@ const channelsToMake = new Set([
   'removeConversation',
   'getAllConversations',
   'getPubkeysInPublicConversation',
-  'searchConversations',
   'searchMessages',
+  'generateSnippetsForMessages',
   'saveMessage',
   'cleanSeenMessages',
   'cleanLastHashes',
@@ -52,6 +55,7 @@ const channelsToMake = new Set([
   'markAllAsReadByConversationNoExpiration',
   'getUnreadCountByConversation',
   'getMessageCountByType',
+  'getOutgoingMessageCountOutsideCommunities',
   'removeAllMessagesInConversation',
   'findAllMessageFromSendersInConversation',
   'findAllMessageHashesInConversation',
@@ -60,6 +64,7 @@ const channelsToMake = new Set([
   'getMessageCount',
   'filterAlreadyFetchedOpengroupMessage',
   'getMessagesBySenderAndSentAt',
+  'getMessagesByConvoIdAndSentAt',
   'getMessageIdsFromServerIds',
   'getMessageById',
   'getMessagesById',
@@ -70,7 +75,7 @@ const channelsToMake = new Set([
   'getNextExpiringMessage',
   'getMessagesByConversation',
   'getLastMessagesByConversation',
-  'getOldestMessageInConversation',
+  'getOldestMessageIdInConversation',
   'getFirstUnreadMessageIdInConversation',
   'getFirstUnreadMessageWithMention',
   'hasConversationOutgoingMessage',
@@ -90,6 +95,7 @@ const channelsToMake = new Set([
   'getMessagesWithFileAttachments',
   ...channelsToMakeForOpengroupV2,
   ...channelsToMakeForConfigDumps,
+  ...channelsToMakeForUnsupportedMessages,
 ]);
 
 const SQL_CHANNEL_KEY = 'sql-channel';
@@ -232,11 +238,6 @@ function updateJob(id: number, data: any) {
 }
 
 function removeJob(id: number) {
-  if (_DEBUG) {
-    jobs[id].complete = true;
-    return;
-  }
-
   if (jobs[id].timer) {
     global.clearTimeout(jobs[id].timer);
     jobs[id].timer = null;

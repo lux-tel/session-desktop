@@ -2,10 +2,17 @@ import { SessionDataTestId } from 'react';
 import { useSelector } from 'react-redux';
 import styled from 'styled-components';
 import { useMessageExpirationPropsById } from '../../../../hooks/useParamSelector';
-import { useMessageStatus } from '../../../../state/selectors';
+import {
+  useMessageIsControlMessage,
+  useMessageIsDeleted,
+  useMessageStatus,
+} from '../../../../state/selectors';
 
 import { useIsDetailMessageView } from '../../../../contexts/isDetailViewContext';
-import { getMostRecentOutgoingMessageId } from '../../../../state/selectors/conversations';
+import {
+  getMostRecentOutgoingMessageId,
+  getMostRecentOutgoingReadMessageId,
+} from '../../../../state/selectors/conversations';
 import { useSelectedIsGroupOrCommunity } from '../../../../state/selectors/selectedConversation';
 import { SpacerXS } from '../../../basic/Text';
 import { ExpireTimer } from '../../ExpireTimer';
@@ -37,8 +44,10 @@ export const MessageStatus = ({ messageId, dataTestId }: Props) => {
 
   const status = useMessageStatus(messageId);
   const selected = useMessageExpirationPropsById(messageId);
+  const isControlMessage = useMessageIsControlMessage(messageId);
+  const isDeletedMessage = useMessageIsDeleted(messageId);
 
-  if (!messageId || !selected || isDetailView) {
+  if (!messageId || !selected || isDetailView || isControlMessage || isDeletedMessage) {
     return null;
   }
   const isIncoming = selected.direction === 'incoming';
@@ -118,6 +127,11 @@ function useIsMostRecentOutgoingMessage(messageId: string) {
   return mostRecentOutgoingMessageId === messageId;
 }
 
+function useIsMostRecentOutgoingReadMessage(messageId: string) {
+  const mostRecentOutgoingReadMessageId = useSelector(getMostRecentOutgoingReadMessageId);
+  return mostRecentOutgoingReadMessageId === messageId;
+}
+
 function MessageStatusExpireTimer(props: Pick<Props, 'messageId'>) {
   const selected = useMessageExpirationPropsById(props.messageId);
   if (
@@ -190,7 +204,7 @@ const MessageStatusSent = ({ dataTestId, messageId }: Omit<Props, 'isDetailView'
       $clickable={false}
     >
       <TextDetails text={tr('disappearingMessagesSent')} textColor="var(--text-secondary-color)" />
-      <IconForExpiringMessageId messageId={messageId} unicode={LUCIDE_ICONS_UNICODE.CHECK} />
+      <IconForExpiringMessageId messageId={messageId} unicode={LUCIDE_ICONS_UNICODE.CIRCLE_CHECK} />
     </MessageStatusContainer>
   );
 };
@@ -203,10 +217,10 @@ const MessageStatusRead = ({
   const isExpiring = useIsExpiring(messageId);
   const isGroup = useSelectedIsGroupOrCommunityInternal();
 
-  const isMostRecentOutgoingMessage = useIsMostRecentOutgoingMessage(messageId);
+  const isMostRecentOutgoingReadMessage = useIsMostRecentOutgoingReadMessage(messageId);
 
   // we hide an outgoing "read" message status which is not expiring except for the most recent message
-  if (!isIncoming && !isExpiring && !isMostRecentOutgoingMessage) {
+  if (!isIncoming && !isExpiring && !isMostRecentOutgoingReadMessage) {
     return null;
   }
 

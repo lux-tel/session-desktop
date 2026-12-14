@@ -1,8 +1,6 @@
-import { type RefObject, useRef, useState } from 'react';
+import { useState } from 'react';
 import styled from 'styled-components';
-import useMount from 'react-use/lib/useMount';
 import { getAppDispatch } from '../../../../state/dispatch';
-import { useHotkey } from '../../../../hooks/useHotkey';
 import { useOurConversationUsername, useOurAvatarPath } from '../../../../hooks/useParamSelector';
 import { UserUtils, ToastUtils } from '../../../../session/utils';
 import { resetConversationExternal } from '../../../../state/ducks/conversations';
@@ -31,49 +29,17 @@ import { ModalPencilIcon } from '../../shared/ModalPencilButton';
 import { ProfileHeader, ProfileName } from '../components';
 import type { ProfileDialogModes } from '../ProfileDialogModes';
 import { tr } from '../../../../localization/localeTools';
-import { getIsProAvailableMemo } from '../../../../hooks/useIsProAvailable';
 import { setDebugMode } from '../../../../state/ducks/debug';
 import { useHideRecoveryPasswordEnabled } from '../../../../state/selectors/settings';
 import { OnionStatusLight } from '../../OnionStatusPathDialog';
 import { UserSettingsModalContainer } from '../components/UserSettingsModalContainer';
+import { getIsProAvailableMemo } from '../../../../hooks/useIsProAvailable';
 import { useCurrentUserHasExpiredPro, useCurrentUserHasPro } from '../../../../hooks/useHasPro';
-import { NetworkTime } from '../../../../util/NetworkTime';
-import { APP_URL, DURATION_SECONDS } from '../../../../session/constants';
-import { getFeatureFlag } from '../../../../state/ducks/types/releasedFeaturesReduxTypes';
+import { APP_URL } from '../../../../session/constants';
 import { useUserSettingsCloseAction } from './userSettingsHooks';
-import {
-  useProBackendProDetails,
-  useProBackendRefetch,
-} from '../../../../state/selectors/proBackendData';
-
-const handleKeyQRMode = (mode: ProfileDialogModes, setMode: (mode: ProfileDialogModes) => void) => {
-  switch (mode) {
-    case 'default':
-      setMode('qr');
-      break;
-    case 'qr':
-      setMode('default');
-      break;
-    default:
-  }
-};
-
-const handleKeyCancel = (
-  mode: ProfileDialogModes,
-  setMode: (mode: ProfileDialogModes) => void,
-  inputRef: RefObject<HTMLInputElement | null>
-) => {
-  switch (mode) {
-    case 'qr':
-      if (inputRef.current !== null && document.activeElement === inputRef.current) {
-        return;
-      }
-      setMode('default');
-      break;
-    case 'default':
-    default:
-  }
-};
+import { focusVisibleBoxShadowOutsetStr } from '../../../../styles/focusVisible';
+import { createButtonOnKeyDownForClickEventHandler } from '../../../../util/keyboardShortcuts';
+import { useDebugMode } from '../../../../state/selectors/debug';
 
 function SessionIconForSettings(props: Omit<SessionIconProps, 'iconSize' | 'style'>) {
   return (
@@ -152,7 +118,7 @@ function MiscSection() {
       />
       <PanelIconButton
         iconElement={
-          <div style={{ width: 'var(--user-settings-icon-min-width)' }}>
+          <div style={{ width: 'var(--user-settings-icon-min-width)', justifyItems: 'center' }}>
             <OnionStatusLight inActionPanel={false} handleClick={undefined} />
           </div>
         }
@@ -219,7 +185,7 @@ function SettingsSection() {
         }
         text={{ token: 'sessionMessageRequests' }}
         onClick={() => {
-          dispatch(sectionActions.setLeftOverlayMode('message-requests'));
+          dispatch(sectionActions.setLeftOverlayMode({ type: 'message-requests', params: null }));
           dispatch(userSettingsModal(null));
           dispatch(resetConversationExternal());
         }}
@@ -288,7 +254,7 @@ const StyledVersionInfo = styled.div`
   font-size: var(--font-size-sm);
 `;
 
-const StyledSpanSessionInfo = styled.span<{ opacity?: number }>`
+const StyledButtonSessionInfo = styled.span<{ opacity?: number }>`
   opacity: ${props => props.opacity ?? 0.5};
   transition: var(--default-duration);
   user-select: text;
@@ -300,18 +266,40 @@ const StyledSpanSessionInfo = styled.span<{ opacity?: number }>`
 `;
 
 const SessionInfo = () => {
-  const [clickCount, setClickCount] = useState(0);
-
+  const [, setClickCount] = useState(0);
   const dispatch = getAppDispatch();
+  const inDebugMode = useDebugMode();
+
+  const onClickLogo = () => showLinkVisitWarningDialog('https://token.getsession.org/', dispatch);
+
+  const onClickVersion = () =>
+    showLinkVisitWarningDialog(
+      `https://github.com/session-foundation/session-desktop/releases/tag/v${window.versionInfo.version}`,
+      dispatch
+    );
+
+  const onClickCommit = () =>
+    setClickCount(n => {
+      if (n === 9) {
+        dispatch(setDebugMode(!inDebugMode));
+        ToastUtils.pushToastSuccess(
+          'toggle-debug-mode',
+          tr(inDebugMode ? 'debugModeDisabledToastDev' : 'debugModeEnabledToastDev')
+        );
+        return 0;
+      }
+      return n + 1;
+    });
+
+  const onKeyDownVersion = createButtonOnKeyDownForClickEventHandler(onClickVersion);
+  const onKeyDownCommit = createButtonOnKeyDownForClickEventHandler(onClickCommit);
 
   return (
     <StyledVersionInfo>
       <SessionIconButton
         iconSize="medium"
         iconType="sessionTokenLogoWithText"
-        onClick={() => {
-          showLinkVisitWarningDialog('https://token.getsession.org/', dispatch);
-        }}
+        onClick={onClickLogo}
         // disable transition here as the transition does the opposite that usual (hovering makes it more opaque/bright)
         style={{ transition: 'none' }}
       />
@@ -321,27 +309,12 @@ const SessionInfo = () => {
         $alignItems="center"
         $flexGap="var(--margins-sm)"
       >
-        <StyledSpanSessionInfo
-          onClick={() => {
-            showLinkVisitWarningDialog(
-              `https://github.com/session-foundation/session-desktop/releases/tag/v${window.versionInfo.version}`,
-              dispatch
-            );
-          }}
-        >
+        <StyledButtonSessionInfo onKeyDown={onKeyDownVersion} onClick={onClickVersion} tabIndex={0}>
           v{window.versionInfo.version}
-        </StyledSpanSessionInfo>
-        <StyledSpanSessionInfo
-          onClick={() => {
-            setClickCount(clickCount + 1);
-            if (clickCount === 10) {
-              dispatch(setDebugMode(true));
-              setClickCount(0);
-            }
-          }}
-        >
+        </StyledButtonSessionInfo>
+        <StyledButtonSessionInfo onKeyDown={onKeyDownCommit} onClick={onClickCommit} tabIndex={0}>
           {window.versionInfo.commitHash?.slice(0, 8)}
-        </StyledSpanSessionInfo>
+        </StyledButtonSessionInfo>
       </Flex>
     </StyledVersionInfo>
   );
@@ -350,12 +323,9 @@ const SessionInfo = () => {
 export const DefaultSettingPage = (modalState: UserSettingsModalState) => {
   const dispatch = getAppDispatch();
   const closeAction = useUserSettingsCloseAction(modalState);
-  const { t } = useProBackendProDetails();
-  const refetch = useProBackendRefetch();
 
   const profileName = useOurConversationUsername() || '';
   const [enlargedImage, setEnlargedImage] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   const avatarPath = useOurAvatarPath() || '';
   const us = UserUtils.getOurPubKeyStrFromCache();
@@ -366,22 +336,10 @@ export const DefaultSettingPage = (modalState: UserSettingsModalState) => {
     dispatch(updateConversationDetailsModal({ conversationId: us }));
   };
 
-  useHotkey('v', () => handleKeyQRMode(mode, setMode));
-  useHotkey('Backspace', () => handleKeyCancel(mode, setMode, inputRef));
-
   function copyAccountIdToClipboard() {
     window.clipboard.writeText(us);
     ToastUtils.pushCopiedToClipBoard();
   }
-
-  useMount(() => {
-    if (!getFeatureFlag('proAvailable')) {
-      return;
-    }
-    if (NetworkTime.nowSeconds() > t + 1 * DURATION_SECONDS.MINUTES) {
-      void refetch();
-    }
-  });
 
   return (
     <UserSettingsModalContainer
@@ -428,8 +386,11 @@ export const DefaultSettingPage = (modalState: UserSettingsModalState) => {
             <SessionLucideIconButton
               iconSize="small"
               unicode={LUCIDE_ICONS_UNICODE.COPY}
-              iconColor="var(--renderer-span-primary)"
+              iconColor="var(--renderer-span-primary-color)"
               onClick={copyAccountIdToClipboard}
+              // some padding because the box-shadow does not look good otherwise
+              padding="3px"
+              focusVisibleEffect={focusVisibleBoxShadowOutsetStr()}
             />
           }
           style={{

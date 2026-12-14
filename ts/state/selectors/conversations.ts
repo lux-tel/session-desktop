@@ -7,11 +7,9 @@ import { useSelector } from 'react-redux';
 import {
   ConversationLookupType,
   ConversationsStateType,
-  lookupQuote,
+  lookupQuoteInStore,
   MessageModelPropsWithConvoProps,
   MessageModelPropsWithoutConvoProps,
-  PropsForQuote,
-  QuoteLookupType,
   ReduxConversationType,
   SortedMessageModelProps,
   type PropsForMessageWithoutConvoProps,
@@ -20,9 +18,6 @@ import { StateType } from '../reducer';
 
 import { ReplyingToMessageProps } from '../../components/conversation/composition/CompositionBox';
 import { MessageAttachmentSelectorProps } from '../../components/conversation/message/message-content/MessageAttachment';
-import { MessageContentSelectorProps } from '../../components/conversation/message/message-content/MessageContent';
-import { MessageContentWithStatusSelectorProps } from '../../components/conversation/message/message-content/MessageContentWithStatus';
-import { GenericReadableMessageSelectorProps } from '../../components/conversation/message/message-item/GenericReadableMessage';
 import { hasValidIncomingRequestValues } from '../../models/conversation';
 import { isOpenOrClosedGroup } from '../../models/conversationAttributes';
 import { ConvoHub } from '../../session/conversations';
@@ -38,10 +33,12 @@ import { isUsAnySogsFromCache } from '../../session/apis/open_group_api/sogsv3/k
 import { PubKey } from '../../session/types';
 import { UserGroupsWrapperActions } from '../../webworker/workers/browser/libsession_worker_interface';
 import { getSelectedConversationKey } from './selectedConversation';
-import { getModeratorsOutsideRedux, useModerators } from './sogsRoomInfo';
+import { useModerators } from './sogsRoomInfo';
 import type { SessionSuggestionDataItem } from '../../components/conversation/composition/types';
 import { useIsPublic, useWeAreAdmin } from '../../hooks/useParamSelector';
 import { tr } from '../../localization/localeTools';
+import type { QuoteProps } from '../../components/conversation/message/message-content/quote/Quote';
+import { PopoverTriggerPosition } from '../../components/SessionTooltip';
 
 export const getConversations = (state: StateType): ConversationsStateType => state.conversations;
 
@@ -74,8 +71,8 @@ export function usePinnedConversationsCount() {
   return useSelector(getPinnedConversationsCount);
 }
 
-const getConversationQuotes = (state: StateType): QuoteLookupType | undefined => {
-  return state.conversations.quotes;
+const getConversationQuotes = (state: StateType) => {
+  return state.conversations.quotedMessages;
 };
 
 export const getOurPrimaryConversation = createSelector(
@@ -124,25 +121,14 @@ export const hasSelectedConversationOutgoingMessages = createSelector(
   }
 );
 
-export const getFirstUnreadMessageId = (state: StateType): string | undefined => {
+export const getFirstUnreadMessageId = (state: StateType): string | null => {
   return state.conversations.firstUnreadMessageId;
 };
-
-export type MessagePropsType =
-  | 'group-notification'
-  | 'group-invitation'
-  | 'data-extraction'
-  | 'message-request-response'
-  | 'timer-notification'
-  | 'regular-message'
-  | 'call-notification'
-  | 'interaction-notification';
 
 export const getSortedMessagesTypesOfSelectedConversation = createSelector(
   getSortedMessagesOfSelectedConversation,
   getFirstUnreadMessageId,
   (sortedMessages, firstUnreadId) => {
-    const maxMessagesBetweenTwoDateBreaks = 5;
     // we want to show the date break if there is a large jump in time
     // remember that messages are sorted from the most recent to the oldest
     return sortedMessages.map((msg, index) => {
@@ -157,37 +143,12 @@ export const getSortedMessagesTypesOfSelectedConversation = createSelector(
             sortedMessages[index + 1].propsForMessage.timestamp;
 
       const showDateBreak =
-        messageTimestamp - previousMessageTimestamp > maxMessagesBetweenTwoDateBreaks * 60 * 1000
-          ? messageTimestamp
-          : undefined;
+        messageTimestamp - previousMessageTimestamp > 5 * 60 * 1000 ? messageTimestamp : undefined;
 
-      const common = {
+      return {
         showUnreadIndicator: isFirstUnread,
         showDateBreak,
         messageId: msg.propsForMessage.id,
-      };
-
-      const messageType: MessagePropsType = msg.propsForDataExtractionNotification
-        ? ('data-extraction' as const)
-        : msg.propsForMessageRequestResponse
-          ? ('message-request-response' as const)
-          : msg.propsForCommunityInvitation
-            ? ('group-invitation' as const)
-            : msg.propsForGroupUpdateMessage
-              ? ('group-notification' as const)
-              : msg.propsForTimerNotification
-                ? ('timer-notification' as const)
-                : msg.propsForCallNotification
-                  ? ('call-notification' as const)
-                  : msg.propsForInteractionNotification
-                    ? ('interaction-notification' as const)
-                    : ('regular-message' as const);
-
-      return {
-        ...common,
-        message: {
-          messageType,
-        },
       };
     });
   }
@@ -534,8 +495,31 @@ export const getSelectedMessageIds = (state: StateType): Array<string> =>
 export const getIsMessageSelectionMode = (state: StateType): boolean =>
   Boolean(getSelectedMessageIds(state).length);
 
-export const getQuotedMessage = (state: StateType): ReplyingToMessageProps | undefined =>
-  state.conversations.quotedMessage;
+export const getFocusedMessageId = (state: StateType): string | null =>
+  state.conversations.focusedMessageId;
+
+export const getInteractableMessageId = (state: StateType): string | null =>
+  state.conversations.interactableMessageId;
+
+export const getReactionBarTriggerPosition = (state: StateType): PopoverTriggerPosition | null =>
+  state.conversations.reactionBarTriggerPosition;
+
+export const getIsCompositionTextAreaFocused = (state: StateType): boolean =>
+  state.conversations.isCompositionTextAreaFocused;
+
+export const getQuotedMessage = createSelector(
+  [getSelectedConversationKey, getConversations],
+  (
+    selectedConversationKey: string | undefined,
+    state: ConversationsStateType
+  ): ReplyingToMessageProps | undefined => {
+    if (!selectedConversationKey) {
+      return undefined;
+    }
+
+    return state.quotedMessageByConversation[selectedConversationKey];
+  }
+);
 
 export const areMoreMessagesBeingFetched = (state: StateType): boolean =>
   state.conversations.areMoreMessagesBeingFetched || false;
@@ -554,6 +538,22 @@ export const getNextMessageToPlayId = (state: StateType): string | undefined =>
 
 export const getMentionsInput = (state: StateType): Array<SessionSuggestionDataItem> =>
   state.conversations.mentionMembers;
+
+export function useFocusedMessageId() {
+  return useSelector(getFocusedMessageId);
+}
+
+export function useInteractableMessageId() {
+  return useSelector(getInteractableMessageId);
+}
+
+export function useReactionBarTriggerPosition() {
+  return useSelector(getReactionBarTriggerPosition);
+}
+
+export function useIsCompositionTextAreaFocused() {
+  return useSelector(getIsCompositionTextAreaFocused);
+}
 
 /**
  * Returns true if the props are not corresponding to a visible message.
@@ -644,6 +644,15 @@ export const getMostRecentOutgoingMessageId = createSelector(
   }
 );
 
+export const getMostRecentOutgoingReadMessageId = createSelector(
+  getSortedMessagesOfSelectedConversation,
+  (messages: Array<MessageModelPropsWithoutConvoProps>): string | undefined => {
+    return messages.find(
+      m => m.propsForMessage.direction === 'outgoing' && m.propsForMessage.status === 'read'
+    )?.propsForMessage.id;
+  }
+);
+
 export const getOldestMessageId = createSelector(
   getSortedMessagesOfSelectedConversation,
   (messages: Array<MessageModelPropsWithoutConvoProps>): string | undefined => {
@@ -665,10 +674,6 @@ export const getYoungestMessageId = createSelector(
 
 function getMessagesFromState(state: StateType) {
   return state.conversations.messages;
-}
-
-export function getLoadedMessagesLength(state: StateType) {
-  return getMessagesFromState(state).length;
 }
 
 export function useSelectedHasMessages(): boolean {
@@ -736,21 +741,6 @@ export const getMessagePropsByMessageId = createSelector(
     const groupAdmins = (isGroup && selectedConvo.groupAdmins) || [];
     const weAreAdmin = groupAdmins.includes(ourPubkey) || false;
 
-    const weAreModerator =
-      (isPublic && getModeratorsOutsideRedux(selectedConvo.id).includes(ourPubkey)) || false;
-    // A message is deletable if
-    // either we sent it,
-    // or the convo is not a public one (in this case, we will only be able to delete for us)
-    // or the convo is public and we are an admin or moderator
-    const isDeletable =
-      sender === ourPubkey || !isPublic || (isPublic && (weAreAdmin || weAreModerator));
-
-    // A message is deletable for everyone if
-    // either we sent it no matter what the conversation type,
-    // or the convo is public and we are an admin or moderator
-    const isDeletableForEveryone =
-      sender === ourPubkey || (isPublic && (weAreAdmin || weAreModerator)) || false;
-
     const isSenderAdmin = groupAdmins.includes(sender);
 
     const messageProps: MessageModelPropsWithConvoProps = {
@@ -760,8 +750,6 @@ export const getMessagePropsByMessageId = createSelector(
         isBlocked: !!selectedConvo.isBlocked,
         isPublic: !!isPublic,
         isSenderAdmin,
-        isDeletable,
-        isDeletableForEveryone,
         weAreAdmin,
         conversationType: selectedConvo.type,
         sender,
@@ -807,33 +795,62 @@ export const getMessageReactsProps = createSelector(
   }
 );
 
+function quoteNotFoundWithDetails(author: string, timestamp: number) {
+  return {
+    referencedMessageNotFound: true as const,
+    timestamp,
+    author,
+  };
+}
+
+type QuotePropsAlwaysThere = Pick<QuoteProps, 'author'> & {
+  /**
+   *  this is the quoted message timestamp
+   */
+  timestamp: number;
+};
+
+type QuotePropsNotFound = QuotePropsAlwaysThere & {
+  referencedMessageNotFound: true;
+};
+type QuotePropsFound = QuotePropsAlwaysThere & {
+  referencedMessageNotFound: false;
+  id: string;
+  convoId: string;
+} & Pick<QuoteProps, 'isFromMe' | 'text' | 'attachment' | 'isDeleted'>;
+
 export const getMessageQuoteProps = createSelector(
   getConversationLookup,
-  getMessagesOfSelectedConversation,
   getConversationQuotes,
   getMessagePropsByMessageId,
   (
     conversationLookup,
-    messagesProps,
-    quotesProps,
+    quotesInStore,
     msgGlobalProps
-  ): { quote: PropsForQuote } | undefined => {
+  ): QuotePropsNotFound | QuotePropsFound | null => {
     if (!msgGlobalProps || isEmpty(msgGlobalProps)) {
-      return undefined;
+      return null;
     }
 
     const msgProps = msgGlobalProps.propsForMessage;
 
     if (!msgProps.quote || isEmpty(msgProps.quote)) {
-      return undefined;
+      return null;
     }
 
-    const { id } = msgProps.quote;
+    const { timestamp } = msgProps.quote;
     let { author } = msgProps.quote;
 
-    if (!id || !author) {
-      return undefined;
+    if (!timestamp) {
+      return null;
     }
+
+    // NOTE: if the message is not found, we still want to render the quote
+
+    const { foundProps } = lookupQuoteInStore({
+      timestamp: toNumber(timestamp),
+      quotedMessagesInStore: quotesInStore,
+    });
 
     const isFromMe = isUsAnySogsFromCache(author) || false;
 
@@ -842,38 +859,24 @@ export const getMessageQuoteProps = createSelector(
       author = UserUtils.getOurPubKeyStrFromCache();
     }
 
-    // NOTE: if the message is not found, we still want to render the quote
-    const quoteNotFound = {
-      quote: {
-        id,
-        author,
-        isFromMe,
-        referencedMessageNotFound: true,
-      },
-    };
-
-    if (!quotesProps || isEmpty(quotesProps)) {
-      return quoteNotFound;
+    if (!foundProps) {
+      return quoteNotFoundWithDetails(author, timestamp);
     }
 
-    const sourceMessage = lookupQuote(quotesProps, messagesProps, toNumber(id), author);
-    if (!sourceMessage) {
-      return quoteNotFound;
-    }
-
-    const sourceMsgProps = sourceMessage.propsForMessage;
-    if (!sourceMsgProps || sourceMsgProps.isDeleted) {
-      return quoteNotFound;
+    const sourceMsgProps = foundProps.propsForMessage;
+    if (!sourceMsgProps) {
+      return quoteNotFoundWithDetails(author, timestamp);
     }
 
     const convo = conversationLookup[sourceMsgProps.convoId];
+
     if (!convo) {
-      return quoteNotFound;
+      return quoteNotFoundWithDetails(author, timestamp);
     }
 
     const attachment = sourceMsgProps.attachments && sourceMsgProps.attachments[0];
 
-    const quote: PropsForQuote = {
+    return {
       text: sourceMsgProps.text,
       attachment: attachment ? processQuoteAttachment(attachment) : undefined,
       isFromMe,
@@ -881,10 +884,8 @@ export const getMessageQuoteProps = createSelector(
       id: sourceMsgProps.id,
       referencedMessageNotFound: false,
       convoId: convo.id,
-    };
-
-    return {
-      quote,
+      timestamp: toNumber(timestamp),
+      isDeleted: sourceMsgProps.isDeleted,
     };
   }
 );
@@ -920,75 +921,7 @@ export const getIsMessageSelected = createSelector(
       return false;
     }
 
-    const { id } = props.propsForMessage;
-
-    return selectedIds.includes(id);
-  }
-);
-
-export const getMessageContentSelectorProps = createSelector(
-  getMessagePropsByMessageId,
-  (props): MessageContentSelectorProps | undefined => {
-    if (!props || isEmpty(props)) {
-      return undefined;
-    }
-
-    const msgProps: MessageContentSelectorProps = {
-      ...pick(props.propsForMessage, [
-        'direction',
-        'serverTimestamp',
-        'text',
-        'timestamp',
-        'previews',
-        'quote',
-        'attachments',
-      ]),
-    };
-
-    return msgProps;
-  }
-);
-
-export const getMessageContentWithStatusesSelectorProps = createSelector(
-  getMessagePropsByMessageId,
-  (props): MessageContentWithStatusSelectorProps | undefined => {
-    if (!props || isEmpty(props)) {
-      return undefined;
-    }
-
-    const isGroup =
-      props.propsForMessage.conversationType !== 'private' && !props.propsForMessage.isPublic;
-
-    const msgProps: MessageContentWithStatusSelectorProps = {
-      ...pick(props.propsForMessage, ['conversationType', 'direction', 'isDeleted']),
-      isGroup,
-    };
-
-    return msgProps;
-  }
-);
-
-export const getGenericReadableMessageSelectorProps = createSelector(
-  getMessagePropsByMessageId,
-  (props): GenericReadableMessageSelectorProps | undefined => {
-    if (!props || isEmpty(props)) {
-      return undefined;
-    }
-
-    const msgProps: GenericReadableMessageSelectorProps = pick(props.propsForMessage, [
-      'convoId',
-      'direction',
-      'conversationType',
-      'expirationDurationMs',
-      'expirationTimestamp',
-      'isExpired',
-      'isUnread',
-      'receivedAt',
-      'isDeleted',
-      'isKickedFromGroup',
-    ]);
-
-    return msgProps;
+    return selectedIds.includes(props.propsForMessage.id);
   }
 );
 
